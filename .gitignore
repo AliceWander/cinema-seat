@@ -1,0 +1,36 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ---- Node ----
+node_modules/
+dist/
+*.local
+
+# ---- 环境与密钥（绝不入库）----
+.env
+.env.*
+!.env.example
+
+# ---- 课程资料，不入库 ----
+*.pptx
+*.ppt
+bmad_slides/
+补充说明.txt
+~$*
+作业执行流程.md
+
+# ---- 编辑器与系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ---- 工具缓存 ----
+.workbuddy/
+.slidep/
