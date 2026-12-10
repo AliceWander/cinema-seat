@@ -11,14 +11,16 @@
 
 ## 2. 当前进度
 
-| 阶段 | 状态 |
-|---|---|
-| 环境准备 | 🔄 进行中 |
-| 选题登记 | ✅ 已完成 |
-| 分析 / 规划产物 | ⬜ 未开始 |
-| 架构与故事拆分 | ⬜ 未开始 |
-| 实现与测试 | ⬜ 未开始 |
-| 复盘与交付 | ⬜ 未开始 |
+| 阶段 | 状态 | 产物 |
+|---|---|---|
+| 环境准备 | ✅ 完成 | BMAD-METHOD 6.12.1（core / bmm / bmb，34 个 skill） |
+| 选题登记 | ✅ 完成 | 电影票选座系统（并发风险：座位独占） |
+| 分析 · 产品简报 | ✅ 完成 | `brief.md` + `addendum.md`（补充材料） |
+| 规划 · PRD | ✅ 完成 | FR-1~FR-14 / NFR-1~NFR-5 / 6 项 Non-Goals |
+| 方案 · 架构 | ✅ 完成 | 5 条 ADR（每条含被否决备选与理由）+ 讲解文档 |
+| 方案 · 史诗与故事 | ⬜ 未开始 | 预期 3 史诗 / 14 故事 |
+| 实施 · 源码与测试 | ⬜ 未开始 | — |
+| 复盘与交付 | ⬜ 未开始 | — |
 
 > 本节随课程推进同步更新。仓库中未出现的产物，即代表尚未生成——不以计划代替事实。
 
@@ -37,15 +39,31 @@
 
 ## 6. 目录结构
 
-当前实际结构：
+当前实际结构（✅ = 已有产物，⬜ = 待生成）：
 
 ```
 cinema-seat/
 ├── .gitignore
-├── README.md
-├── decision-log.md      # 人机决策日志（待积累）
-├── retrospective.md     # 复盘报告（待实验 A 完成）
-└── sprint-status.yaml   # 冲刺状态（待填入故事）
+├── .claude/skills/          # BMAD 安装生成的 34 个 skill（入库，队友 clone 即可用）
+├── .workbuddy/skills/       # 同一批 skill 的桥接副本（本地，已 gitignore，不入库）
+├── _bmad/                   # BMAD 核心与模块配置（core / bmm / bmb）
+├── _bmad-output/            # 所有工作流产物
+│   └── planning-artifacts/
+│       ├── briefs/brief-cinema-seat-2026-12-10/
+│       │   ├── brief.md             ✅ 产品简报
+│       │   ├── addendum.md          ✅ 补充材料（考虑过什么、为什么没选）
+│       │   └── .memlog.md           ✅ 该工作流决策事件流
+│       ├── prds/prd-cinema-seat-2026-12-10/
+│       │   ├── prd.md               ✅ FR-1~14 / NFR-1~5
+│       │   └── .memlog.md           ✅
+│       └── architecture/architecture-cinema-seat-2026-12-10/
+│           ├── ARCHITECTURE-SPINE.md    ✅ 5 条 ADR + 不变量
+│           ├── architecture-overview.html ✅ 讲解文档
+│           └── .memlog.md               ✅
+├── decision-log.md          ✅ 人机决策日志（26 条，其中 18 条否决/实质修改）
+├── retrospective.md         ⬜ 复盘报告（待实验 A 完成）
+├── sprint-status.yaml       ⬜ 冲刺状态（待填入故事）
+└── docs/                    ⬜ 待建：ai-sessions/ 存放各工作流会话记录
 ```
 
-后续将由 BMAD 工作流与实现阶段生成 `_bmad-output/`、应用源码与测试目录，届时同步更新本节。
+应用源码（`src/seat`、`src/order`、`src/ops`、`src/shared`）与测试目录（`tests/`）在实施阶段生成，届时同步更新本节。目录命名以架构脊柱的 Structural Seed 为准。
