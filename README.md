@@ -37,7 +37,34 @@
 
 ## 5. 启动步骤
 
-> 待实现完成后填写。本节内容须与仓库中真实存在的文件一致，不得提前写入尚不存在的命令与依赖。
+前置：Node.js 22 LTS、本机 PostgreSQL 16（默认库 `cinema_seat`）。
+
+```bash
+# 1. 建库（库名需与 DATABASE_URL 一致；用 psql / pgAdmin 均可）
+createdb -h localhost -U postgres cinema_seat
+
+# 2. 安装依赖（postinstall 会自动执行 prisma generate）
+npm install
+
+# 3. 配置连接串：复制模板后按需修改（Windows 用 copy .env.example .env）
+cp .env.example .env
+
+# 4. 迁移 + 确定性种子（1 场次 · 8×12=96 座 · available 80 / locked 10 / sold 6）
+npm run db:migrate
+npm run db:seed
+
+# 5. 启动：Express(3000) + Vite(5173)
+npm run dev
+```
+
+- 健康检查：`curl -s -o /dev/null -w "%{http_code}" localhost:3000/health` → `200`
+- 选座页：<http://localhost:5173>（`/api` 由 Vite 代理到 Express）
+- 只读接口：`GET /api/shows`、`GET /api/shows/:showId/seats`
+- 独立启动：`npm run dev:api` / `npm run dev:web`；测试 `npm test`（需库可达，缺失表时自动补迁移）；类型检查 `npm run typecheck`
+
+默认连接串为 `postgresql://postgres:postgres@localhost:5432/cinema_seat?schema=public`，通过 `.env` 的 `DATABASE_URL` 覆盖；`.env` 不入库。数据库不可达时接口直接失败，不使用 mock/SQLite 顶替。
+
+当前故事（1.1）只做展示：进入页面拉取一次座位图，另有「刷新座位图」按钮；不做轮询与推送（实时推送在 1.2 锁座之后提供）。
 
 ## 6. 目录结构
 
@@ -46,7 +73,14 @@
 ```
 cinema-seat/
 ├── .gitignore
+├── .env.example             ✅ DATABASE_URL / PORT 模板（.env 不入库）
 ├── AGENTS.md                ✅ 智能体规则书（12 条实现规则，交付前改名为 project-context.md）
+├── README.md
+├── package.json             ✅ scripts：dev / dev:api / dev:web / test / typecheck / db:migrate / db:seed
+├── package-lock.json
+├── tsconfig.json            ✅ 单包 TS 配置（server + web + tests 一起 typecheck）
+├── vitest.config.ts         ✅ 测试入口（globalSetup 负责补迁移）
+├── prisma.config.ts         ✅ Prisma 7 配置（schema / migrations / seed 入口）
 ├── .claude/skills/          # BMAD 安装生成的 34 个 skill（入库，队友 clone 即可用）
 ├── .workbuddy/skills/       # 同一批 skill 的桥接副本（本地，已 gitignore，不入库）
 ├── _bmad/                   # BMAD 核心与模块配置（core / bmm / bmb）
@@ -65,10 +99,32 @@ cinema-seat/
 │   │   │   └── .memlog.md               ✅
 │   │   └── epics.md                 ✅ 3 史诗 / 14 条故事（FR→ADR→故事→冲刺 全标注）
 │   └── implementation-artifacts/
-│       └── sprint-status.yaml       ✅ 14 故事全 backlog（交付前移到仓库根）
+│       ├── sprint-status.yaml       ✅ 故事状态（交付前移到仓库根）
+│       ├── epic-1-context.md        ✅ Epic 1 上下文
+│       └── spec-1-1-seat-map-display.md ✅ Story 1.1 规格
+├── prisma/
+│   ├── schema.prisma        ✅ Show / Seat + SeatStatus 枚举、索引与唯一约束
+│   ├── seed.ts              ✅ 确定性种子：1 场次 · 8×12=96 座（80/10/6）
+│   └── migrations/          ✅ 迁移 SQL（Prisma 约定目录）
+├── src/                     ✅ 应用源码（模块化单体）
+│   ├── app.ts               # Express 装配：/health、座位域路由、404 与错误中间件
+│   ├── server.ts            # 启动与优雅关闭
+│   ├── seat/                # 座位域：seat-map.service.ts（聚合查询）、seat-map.routes.ts
+│   ├── shared/              # 跨域共享：config.ts、db.ts、errors.ts
+│   ├── order/               ⬜ Epic 2：下单、出票、支付回调
+│   ├── ops/                 ⬜ Epic 3：监控、强制回收/作废、对账
+│   └── generated/           # prisma generate 产物（已 gitignore，不入库）
+├── web/                     ✅ 前端 SPA（Vite + React 19）
+│   ├── index.html
+│   ├── vite.config.ts       # dev 时 /api 代理到 Express
+│   └── src/                 # main.tsx、App.tsx、SeatMap.tsx、api.ts、types.ts、seat-map.css
+├── tests/
+│   ├── global-setup.ts      ✅ 真实库探测 + 缺失表时补迁移（禁止 mock/SQLite 顶替）
+│   ├── seat-map.test.ts     ✅ 接口与边界（supertest + Vitest）
+│   └── seat-map.dom.test.tsx ✅ 三态 class 互斥与 CSS 契约（jsdom）
 ├── decision-log.md          ✅ 人机决策日志（34 条，其中 24 条否决/实质修改）
 ├── retrospective.md         ⬜ 复盘报告（待实验 A 完成）
 └── docs/                    ⬜ 待建：ai-sessions/ 存放各工作流会话记录
 ```
 
-应用源码（`src/seat`、`src/order`、`src/ops`、`src/shared`）与测试目录（`tests/`）在实施阶段生成，届时同步更新本节。目录命名以架构脊柱的 Structural Seed 为准。
+`src/order`、`src/ops` 与 `tests/concurrency`、`tests/e2e` 仍为待建（Epic 2 / Epic 3），目录命名以架构脊柱的 Structural Seed 为准。

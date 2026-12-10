@@ -1,0 +1,47 @@
+// 座位域数据模型。座位状态唯一真相源是 seat.status（ADR-3）：
+// lock / ticket 表只是历史账本，禁止用其存在性反推座位状态。
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+// Prisma 7：连接串不再写在 schema 里，Migrate 走 prisma.config.ts，运行时走 driver adapter（见 src/shared/db.ts）。
+datasource db {
+  provider = "postgresql"
+}
+
+enum SeatStatus {
+  available
+  locked
+  sold
+}
+
+/// 场次（一次放映）。时间字段一律存 UTC。
+model Show {
+  id        Int      @id @default(autoincrement())
+  title     String
+  screen    String
+  startsAt  DateTime @map("starts_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  seats Seat[]
+
+  @@map("show")
+}
+
+/// 座位。rowLabel(A–H) / colLabel(1–12) 是给观众看的座号，不用二维数组下标。
+model Seat {
+  id       Int        @id @default(autoincrement())
+  showId   Int        @map("show_id")
+  rowLabel String     @map("row_label")
+  colLabel String     @map("col_label")
+  status   SeatStatus @default(available)
+
+  show Show @relation(fields: [showId], references: [id], onDelete: Cascade)
+
+  // 座位图按 (场次, 状态) 过滤；同场次内座号唯一。
+  @@unique([showId, rowLabel, colLabel])
+  @@index([showId, status])
+  @@map("seat")
+}

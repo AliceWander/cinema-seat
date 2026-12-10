@@ -1,0 +1,78 @@
+/**
+ * 错误码与错误体序列化的唯一出处（AGENTS.md：禁止在业务代码里裸写错误字符串或临时新造错误码）。
+ * HTTP 语义：400 参数错 / 403 无权限 / 404 资源不存在 / 409 状态冲突 / 500 内部错误。
+ */
+export const ErrorCodes = {
+  INVALID_ARGUMENT: 'INVALID_ARGUMENT',
+  SHOW_NOT_FOUND: 'SHOW_NOT_FOUND',
+  NOT_FOUND: 'NOT_FOUND',
+  INTERNAL_ERROR: 'INTERNAL_ERROR',
+} as const;
+
+export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
+
+export interface ErrorBody {
+  error: {
+    code: ErrorCode;
+    message: string;
+  };
+}
+
+/** 业务错误的唯一载体：code 是稳定契约，message 面向人。 */
+export class AppError extends Error {
+  readonly code: ErrorCode;
+  readonly status: number;
+
+  constructor(code: ErrorCode, status: number, message: string) {
+    super(message);
+    this.name = 'AppError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export function invalidArgument(message: string): AppError {
+  return new AppError(ErrorCodes.INVALID_ARGUMENT, 400, message);
+}
+
+export function showNotFound(showId: number): AppError {
+  return new AppError(ErrorCodes.SHOW_NOT_FOUND, 404, `场次不存在：${showId}`);
+}
+
+export function routeNotFound(method: string, path: string): AppError {
+  return new AppError(ErrorCodes.NOT_FOUND, 404, `路由不存在：${method} ${path}`);
+}
+
+export function internalError(): AppError {
+  return new AppError(ErrorCodes.INTERNAL_ERROR, 500, '服务器内部错误');
+}
+
+export function toErrorBody(code: ErrorCode, message: string): ErrorBody {
+  return { error: { code, message } };
+}
+
+/** 4xx 语义的普通 Error（如 express.json() 的解析错误带 status: 400）。 */
+function clientErrorStatus(error: unknown): number | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const { status } = error as { status?: unknown };
+  return typeof status === 'number' && status >= 400 && status < 500 ? status : null;
+}
+
+/** 任意异常 → { status, body }。非 AppError 一律 500，且不把内部细节漏给客户端。 */
+export function serializeError(error: unknown): { status: number; body: ErrorBody } {
+  if (error instanceof AppError) {
+    return { status: error.status, body: toErrorBody(error.code, error.message) };
+  }
+
+  const clientStatus = clientErrorStatus(error);
+  if (clientStatus !== null) {
+    // 请求本身有问题：保留 4xx 状态，但只回固定文案，不泄漏解析器原始文本。
+    return {
+      status: clientStatus,
+      body: toErrorBody(ErrorCodes.INVALID_ARGUMENT, '请求格式错误'),
+    };
+  }
+
+  const fallback = internalError();
+  return { status: fallback.status, body: toErrorBody(fallback.code, fallback.message) };
+}
