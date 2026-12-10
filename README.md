@@ -19,6 +19,7 @@
 | 规划 · PRD | ✅ 完成 | FR-1~FR-14 / NFR-1~NFR-5 / 6 项 Non-Goals |
 | 方案 · 架构 | ✅ 完成 | 5 条 ADR（每条含被否决备选与理由）+ 讲解文档 |
 | 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
+| 方案 · 项目上下文 | ✅ 完成 | `AGENTS.md`：12 条实现规则（交付前改名为 `project-context.md`） |
 | 实施 · 源码与测试 | ⬜ 未开始 | — |
 | 复盘与交付 | ⬜ 未开始 | — |
 
@@ -44,6 +45,7 @@
 ```
 cinema-seat/
 ├── .gitignore
+├── AGENTS.md                ✅ 智能体规则书（12 条实现规则，交付前改名为 project-context.md）
 ├── .claude/skills/          # BMAD 安装生成的 34 个 skill（入库，队友 clone 即可用）
 ├── .workbuddy/skills/       # 同一批 skill 的桥接副本（本地，已 gitignore，不入库）
 ├── _bmad/                   # BMAD 核心与模块配置（core / bmm / bmb）
