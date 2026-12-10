@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>电影票选座系统 · 架构讲解</title>
+<style>
+  :root {
+    --bg: #f7f7f8; --card: #ffffff; --ink: #1a1a1e; --muted: #6b6b76;
+    --accent: #c0392b; --line: #e5e5ea; --ok: #1a7f37; --warn: #9a6700;
+    --code-bg: #f0f0f3;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--ink); line-height: 1.7; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 48px 24px 80px; }
+  header { border-bottom: 2px solid var(--accent); padding-bottom: 20px; margin-bottom: 36px; }
+  h1 { font-size: 30px; margin: 0 0 8px; }
+  .subtitle { color: var(--muted); font-size: 15px; }
+  h2 { font-size: 22px; margin: 48px 0 16px; padding-left: 12px; border-left: 4px solid var(--accent); }
+  .ad { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 20px 24px; margin: 20px 0; }
+  .ad h3 { margin: 0 0 12px; font-size: 18px; }
+  .tag { display: inline-block; font-size: 12px; padding: 2px 10px; border-radius: 12px; background: #fdecea; color: var(--accent); font-weight: 600; margin-right: 8px; }
+  .why { color: var(--muted); font-size: 14px; border-top: 1px dashed var(--line); margin-top: 14px; padding-top: 12px; }
+  .why b { color: var(--ink); }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
+  .choice { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px; }
+  .choice .label { font-weight: 700; margin-bottom: 6px; }
+  .choice .pick { color: var(--ok); font-weight: 700; }
+  .choice .reject { color: var(--muted); text-decoration: line-through; }
+  .choice .why { margin-top: 8px; padding-top: 8px; }
+  code { background: var(--code-bg); padding: 1px 6px; border-radius: 4px; font-family: "SF Mono", Consolas, monospace; font-size: 13px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+  .pill { background: var(--code-bg); border: 1px solid var(--line); border-radius: 20px; padding: 4px 14px; font-size: 13px; }
+  ul { padding-left: 20px; }
+  li { margin: 6px 0; }
+  .callout { background: #fff8e6; border-left: 4px solid var(--warn); padding: 14px 18px; border-radius: 6px; margin: 16px 0; font-size: 14px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>电影票选座系统 · 架构讲解</h1>
+  <div class="subtitle">架构脊柱（ARCHITECTURE-SPINE）的配套说明 · 讲清楚每个决策的"为什么" · 2026-12-10</div>
+</header>
+
+<p>这份文档不是架构规范本身——规范在 <code>ARCHITECTURE-SPINE.md</code>，那里只写<b>决策</b>。这里负责把<b>取舍的理由</b>摊开，让评审、队友、答辩时的你，都能回答"为什么这么选"。</p>
+
+<div class="callout">
+  <b>一句话总纲：</b>这个系统的核心不是 CRUD，而是<b>并发下座位状态的正确性</b>。所以架构的第一原则是——<b>正确性交给数据库，而不是交给应用层代码去"先查再写"。</b>下面每一个决策都是这条原则的延伸。
+</div>
+
+<h2>0. 设计范式：模块化单体</h2>
+<div class="grid">
+  <div class="choice">
+    <div class="label"><span class="pick">✓ 选定</span> 模块化单体（Modular Monolith）</div>
+    <div>单进程，按领域切三个模块：<code>seat</code>（座位域）、<code>order</code>（订单域）、<code>ops</code>（运营域）。模块间只走接口/事件，禁止跨模块直接碰对方的表。</div>
+    <div class="why"><b>为什么：</b>课程作业 2 人、2 冲刺、单影院单实例，不需要微服务的分布式复杂度；而"模块边界纪律"又能防住最危险的事——座位状态被订单、运营、对账多方乱写。</div>
+  </div>
+  <div class="choice">
+    <div class="label"><span class="reject">未选</span> 分层架构 / 六边形架构</div>
+    <div class="why"><b>为什么没选：</b>分层架构只约束"从上往下"，不约束"同一层谁碰谁"——座位状态多方写时最容易失控，恰恰是本系统的核心风险。六边形架构样板代码多，而它最大的收益（将来换真实支付通道）已经在 PRD 里明确砍掉了。</div>
+  </div>
+</div>
+
+<h2>1. 核心决策（AD 一览）</h2>
+
+<div class="ad">
+  <h3><span class="tag">ADR-1</span>锁座原子判定落在数据库层</h3>
+  <p>锁座互斥<b>必须在数据库层完成</b>，禁止应用层进程内锁（<code>Map</code>/mutex 锁 seat_id）作为正确性依据。</p>
+  <ul>
+    <li>座位表：条件更新 <code>UPDATE seat SET status='locked' WHERE id=? AND status='available'</code>，<b>以影响行数 == 1 判成功</b>。</li>
+    <li>锁表：偏唯一索引 <code>UNIQUE (seat_id) WHERE released_at IS NULL</code>，物理保证一个座位至多一条有效持锁。</li>
+    <li>需"先读后写"的判定用 <code>SELECT ... FOR UPDATE</code> 在事务内串行化。</li>
+  </ul>
+  <div class="why"><b>为什么：</b>这是教科书级做法——把正确性交给数据库，而不是交给应用层的 if-else 再补一把进程内锁。唯一约束意味着<b>即使应用代码写错了，数据库也会拒绝</b>。而"为什么恰好一个成功"一眼可读、可测（对应 NFR-1）。</div>
+</div>
+
+<div class="ad">
+  <h3><span class="tag">ADR-2</span>锁与订单的时钟所有权</h3>
+  <p>一个座位在任意时刻<b>仅由锁或订单其中之一计时</b>，禁止两者并行计时。</p>
+  <ul>
+    <li>锁有效性唯一真相源 = <code>expires_at</code> 字段，禁止维护第二份布尔状态。</li>
+    <li>锁转订单是<b>原子接管</b>：同事务标记锁已由订单接管，此后扫描器不再扫它。</li>
+    <li>数值：TTL = 120s，回收扫描周期 = 1s（满足 NFR-2 的「TTL + 一个扫描周期」≤ 5s）。</li>
+  </ul>
+  <div class="why"><b>为什么：</b>不钉死这条，会出现"订单还在支付窗口内，锁却先到期被扫描器释放"的冲突。TTL 120 秒让观众从容付款（不是 15 秒倒计时逼手抖），1 秒扫描周期让"到期→回可选"最坏延迟 1 秒，测试断言稳定通过。</div>
+</div>
+
+<div class="ad">
+  <h3><span class="tag">ADR-3</span>座位状态单一真相源</h3>
+  <p>座位状态是<b>单一枚举字段</b> <code>status ∈ {available, locked, sold}</code>，是权威；锁表、票表只是历史账本，<b>禁止用"有无记录"反推状态</b>。</p>
+  <ul>
+    <li>非法跃迁必须在事务内被数据库拒绝，不靠应用层 if-else 拦截。</li>
+    <li>票表 <code>UNIQUE (order_id)</code> 与 <code>UNIQUE (seat_id, show_id)</code> 在索引层挡重复出票与同座位两张有效票。</li>
+  </ul>
+  <div class="why"><b>为什么：</b>如果状态靠"有没有锁记录/票记录"反推，就会制造"锁记录和座位状态不一致"的分叉——而这正是对账任务（FR-14）要抓的。单一真相源让对账真正有意义，而不是和自己打架。</div>
+</div>
+
+<div class="ad">
+  <h3><span class="tag">ADR-4</span>出票原子性与幂等</h3>
+  <p>出票是<b>单个数据库事务</b>：锁订单行、校验 <code>pending</code>、一步改三处（订单→paid、座位→sold、生成票），任一步失败整体回滚。</p>
+  <ul>
+    <li>幂等键 = <code>order_id</code>，重复回调幂等返回。</li>
+    <li>回调与超时关单竞态：都先 <code>FOR UPDATE</code> 锁订单行，先到者改、后到者幂等放弃。</li>
+    <li>订单已 <code>closed</code> 时收到成功回调 → 拒绝出票 + 退款记录 + 告警。</li>
+  </ul>
+  <div class="why"><b>为什么：</b>这是"钱付了座位没了 / 座位锁死票没出"两种事故的物理免疫。幂等键对应 NFR-4，<code>UNIQUE(order_id)</code> 是最后一道 DB 兜底。</div>
+</div>
+
+<div class="ad">
+  <h3><span class="tag">ADR-5</span>失效可见：监控、回收、对账的任务边界</h3>
+  <p>对账与锁回收是<b>两套独立任务</b>，周期不共用。</p>
+  <ul>
+    <li>锁回收：后台定时扫描（1s），服务 NFR-2 的回收时延。</li>
+    <li>对账：<b>手动触发端点</b>（<code>POST /reconcile</code>）为主，服务 FR-14 的确定性断言。</li>
+    <li>定时对账<b>默认关闭</b>，仅 e2e/demo 开启。</li>
+    <li>开场后座位<b>禁释放</b>（开场时间已到即视为已开场）；作废幂等键 = <code>ticket_id</code>。</li>
+  </ul>
+  <div class="why"><b>为什么：</b>不把两者分开，"注入不一致→自动告警"会让 FR-14 的"零误报"断言在测试里变得不确定；不默认关掉定时对账，同理。开场禁释放防止运营按钮亲手制造超售——这是 PRD 里最强调的一条边界。</div>
+</div>
+
+<h2>2. 技术栈选型（seed，冷启动即定）</h2>
+<div class="pill-row">
+  <span class="pill">TypeScript 全栈</span>
+  <span class="pill">React 19</span>
+  <span class="pill">Vite（SPA）</span>
+  <span class="pill">Node.js 22 LTS</span>
+  <span class="pill">Express</span>
+  <span class="pill">Prisma 7.x</span>
+  <span class="pill">PostgreSQL 16+</span>
+  <span class="pill">CSS Grid 座位图</span>
+</div>
+
+<div class="grid">
+  <div class="choice">
+    <div class="label"><span class="pick">✓</span> TypeScript 全栈</div>
+    <div class="why"><b>为什么：</b>一种语言贯穿前后端，2 人作业上下文切换成本最低；类型系统能在编译期钉死座位状态枚举、订单状态，减少并发判断写错。</div>
+  </div>
+  <div class="choice">
+    <div class="label"><span class="pick">✓</span> PostgreSQL（否决 SQLite）</div>
+    <div class="why"><b>为什么：</b>并发正确性全靠行级锁 + 唯一约束，而 <b>SQLite 不支持行级锁</b>——会直接废掉 ADR-1。PG 的 <code>FOR UPDATE</code> / 偏唯一索引是教科书级成熟。</div>
+  </div>
+  <div class="choice">
+    <div class="label"><span class="pick">✓</span> Prisma 锁 7.x</div>
+    <div class="why"><b>为什么：</b>Prisma 8 当前还是 RC，<code>npx prisma</code> 会误装成 8 却读不了 schema.prisma。锁 7.x（<code>@prisma/client</code> ^7）是稳定选择。<code>FOR UPDATE</code> 等原生原语走 <code>$transaction</code> + raw SQL。</div>
+  </div>
+  <div class="choice">
+    <div class="label"><span class="pick">✓</span> CSS Grid 座位图（否决 SVG）</div>
+    <div class="why"><b>为什么：</b>FR-1 的验收标准就是"检查 DOM 元素 class 列表"，CSS Grid + 每格 div 带 <code>seat--available/locked/sold</code> class 是这条断言的天然载体。</div>
+  </div>
+</div>
+
+<h2>3. 一个贯穿全局的关键取舍</h2>
+<div class="ad">
+  <h3>单实例部署，但正确性<b>不依赖</b>单实例</h3>
+  <p>v1 明确单实例部署（PRD 已定口径），但<b>所有互斥都走 DB 行锁 / 唯一约束，进程内不持有任何唯一性状态</b>。这是专门的一条 ADR，防的是"哪天顺手加个进程内锁把单实例假设焊死"。</p>
+  <div class="why"><b>为什么这条重要：</b>这是本系统"机制比产品活得久"愿景的架构落点——将来要扩多实例，并发逻辑一行不用改，因为正确性从来没押在"只有一个进程"这个会变的假设上。</div>
+</div>
+
+<h2>4. 留给下游 / 已推迟的</h2>
+<ul>
+  <li><b>Prisma 8 升级</b> —— 等稳定版发布再评估，v1 锁 7.x。</li>
+  <li><b>多实例分布式锁</b> —— 已由 ADR-1 保证无需重写，非待办。</li>
+  <li><b>开场后作废补偿口径</b>（换座 / 只退票不退款）—— 不进系统逻辑，仅审计日志要求运营填写处置说明。</li>
+</ul>
+
+<div class="callout" style="margin-top:40px;">
+  <b>下一步：</b>这份架构脊柱会直接喂给 <b>史诗拆分（bmad-create-epics-and-stories）</b>——14 条 FR 会按 AD 的边界切成可测故事。架构决策日志（memlog）同时是课程"决策日志 25 分"的素材来源。
+</div>
+
+</div>
+</body>
+</html>
