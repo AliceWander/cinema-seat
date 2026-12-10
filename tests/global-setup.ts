@@ -4,7 +4,8 @@ import { config } from '../src/shared/config';
 
 /**
  * 测试前置：必须连真实本机 PostgreSQL（禁止 mock/SQLite 顶替）。
- * 库不可达 → 直接失败并给出可操作的提示；表未建 → 自动跑 prisma migrate deploy。
+ * 缺 DATABASE_URL 时 src/shared/config.ts 会在导入阶段就抛出（先于本函数），所以这里只需
+ * 处理「串存在但库连不上」这一种失败，并且不再让人去怀疑 .env 没配。
  */
 export async function setup(): Promise<void> {
   try {
@@ -12,7 +13,7 @@ export async function setup(): Promise<void> {
   } catch (error) {
     console.error(
       `[tests] 数据库不可达：${config.databaseUrl}\n` +
-        '请确认本机 PostgreSQL 16 已启动，且 .env 的 DATABASE_URL 正确（见 .env.example）。',
+        '请确认本机 PostgreSQL 16 已启动、库已创建，且该连接串可直连（psql 同一串能连上）。',
     );
     throw error;
   }

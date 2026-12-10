@@ -12,6 +12,13 @@ const SEATS: SeatView[] = [
   { id: 3, rowLabel: 'A', colLabel: '3', status: 'sold' },
 ];
 
+/**
+ * 用类型标注而非 `as` 断言：从 union 里删掉一个状态时这里会编译失败，
+ * 而 `['available','locked','sold'] as SeatStatus[]` 会先放宽成 string[] 再下转，永远不报错。
+ * 枚举「加」值由 tests/seat-contract.test.ts 的枚举驱动断言覆盖。
+ */
+const ALL_STATUSES: SeatStatus[] = ['available', 'locked', 'sold'];
+
 function seatElements(container: HTMLElement): HTMLButtonElement[] {
   return [...container.querySelectorAll<HTMLButtonElement>('.seat')];
 }
@@ -54,7 +61,7 @@ describe('SeatMap 渲染', () => {
   it('三态各含可区分视觉属性（CSS 契约）', () => {
     const css = readFileSync(resolve(process.cwd(), 'web/src/seat-map.css'), 'utf8');
 
-    const backgrounds = (['available', 'locked', 'sold'] as SeatStatus[]).map((status) => {
+    const backgrounds = ALL_STATUSES.map((status) => {
       const variable = css.match(new RegExp(`--seat-${status}-bg:\\s*([^;]+);`));
       expect(variable, `--seat-${status}-bg 未定义`).not.toBeNull();
 

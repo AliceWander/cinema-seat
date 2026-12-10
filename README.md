@@ -62,7 +62,7 @@ npm run dev
 - 只读接口：`GET /api/shows`、`GET /api/shows/:showId/seats`
 - 独立启动：`npm run dev:api` / `npm run dev:web`；测试 `npm test`（需库可达，缺失表时自动补迁移）；类型检查 `npm run typecheck`
 
-默认连接串为 `postgresql://postgres:postgres@localhost:5432/cinema_seat?schema=public`，通过 `.env` 的 `DATABASE_URL` 覆盖；`.env` 不入库。数据库不可达时接口直接失败，不使用 mock/SQLite 顶替。
+`DATABASE_URL` 没有默认值：缺失或空白时，服务与测试都在导入阶段直接失败，并提示执行 `cp .env.example .env`（`.env` 不入库）。唯一宽容的点是 `prisma generate` —— `postinstall` 早于 `cp .env`，而生成不需要真库；`migrate` / `db seed` 仍会自己要求真实连接串（这条不对称是有意的，见 `prisma.config.ts`）。数据库不可达时接口直接失败，不使用 mock/SQLite 顶替。
 
 当前故事（1.1）只做展示：进入页面拉取一次座位图，另有「刷新座位图」按钮；不做轮询与推送（实时推送在 1.2 锁座之后提供）。
 
