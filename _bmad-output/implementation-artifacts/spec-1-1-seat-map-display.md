@@ -99,7 +99,16 @@ context: []
 
 ## Spec Change Log
 
+- **2026-12-11 · 人工补丁（非评审发现）** — 种子 `startsAt` 由 `2026-12-11T11:30:00Z` 改为 `2027-06-01T11:30:00Z`。理由：Story 3.2 的 AC 是「未开场才允许释放座位」，种子日期被时间追上会使该断言在 M3 反转。来源：人方在 Approve 前直接指出，三轮 Risk Spots 与 33 条评审发现均未覆盖。详见 `decision-log.md` D-035。
+- **2026-12-11 · walkthrough 深挖后修复（`b9a1ab4`）** — ① `DATABASE_URL` 分叉收敛：运行时删掉默认连接串、缺失即抛（`src/shared/config.ts`），CLI 仅对 `prisma generate` 宽容，不对称写进 `prisma.config.ts` 注释；② 座位状态契约改为枚举驱动（`tests/seat-contract.test.ts`：编译期双向键集相等 + 运行时文案/CSS/图例覆盖），明确**不**抽 `src/shared/dto.ts`（web 不 import `src/`）；③ `tests/seat-map.dom.test.tsx` 的 `as SeatStatus[]` 换成类型标注。
+- **2026-12-11 · 未闭合点外移** — 锁座「当前用户」来源、DTO 形状校验触发点，均写入 `spec-1-2-seat-lock-mutex.md` 的 Open Questions，1-1 不实现。
+
 ## Review Triage Log
+
+> **补记（2026-12-11，walkthrough 之后）**：上表判定有两处翻转，保留原判定以便追溯 ——
+> - **17**（契约手抄 / reject）→ 改为「加契约测试」：`tests/seat-contract.test.ts` 以生成 enum 为唯一发现点守住，仍**不**抽共享 dto（web 不 import `src/` 是既有分层约束）。
+> - **19**（`src/shared/config.ts:4` 重复字面量 / reject）→ 该默认连接串已随运行时严格化整段删除，字面量不再存在；`web/src/App.tsx:6` 部分维持 reject。
+> - 另有一条**非评审来源**的发现（种子开场时间），见上「Spec Change Log」第 1 条，已记入 `decision-log.md` D-035。
 
 | # | 位置 | 判定 | 证据 |
 |---|---|---|---|
@@ -147,8 +156,8 @@ context: []
 
 **Commands:**
 - `npm run typecheck` -- 无 TS 错误
-- `npm run db:migrate && npm run db:seed` -- 迁移与种子成功
-- `npm test` -- 全绿，含 I/O 矩阵六行
+- `npm run db:migrate && npm run db:seed` -- 迁移与种子成功（种子场次 `starts_at = 2027-06-01 11:30:00Z`，`> now()` 为真）
+- `npm test` -- 21 项全绿：I/O 矩阵六行 + 配置严格性 3 项 + 座位状态契约 2 项
 - `curl -s -o /dev/null -w "%{http_code}" localhost:3000/health` -- 200
 
 **Manual checks:**

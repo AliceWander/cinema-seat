@@ -6,7 +6,9 @@ const SEED_SHOW = {
   title: '流浪地球 3',
   screen: '1 号厅',
   // 存 UTC；页面按 Asia/Shanghai 展示。
-  startsAt: new Date('2026-12-11T11:30:00.000Z'),
+  // 必须用远期固定值：Story 3.2 的 AC 是「未开场才允许释放座位」，若种子日期被时间追上，
+  // 到 M3 时所有种子场次都已开场，断言会反转（旧值 2026-12-11 即当天）。
+  startsAt: new Date('2027-06-01T11:30:00.000Z'),
 };
 
 const ROW_LABELS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'] as const;
