@@ -1,7 +1,7 @@
 # 电影票选座系统
 
 > 软件项目管理 · BMAD-Method 与多智能体敏捷开发 · 课程作业
-> 当前阶段：**第 1 周 · 环境准备与选题登记**
+> 当前阶段：**第 2 周 · 规划与方案完成，M2 架构答辩就绪**
 
 ## 1. 项目简介
 
@@ -18,7 +18,7 @@
 | 分析 · 产品简报 | ✅ 完成 | `brief.md` + `addendum.md`（补充材料） |
 | 规划 · PRD | ✅ 完成 | FR-1~FR-14 / NFR-1~NFR-5 / 6 项 Non-Goals |
 | 方案 · 架构 | ✅ 完成 | 5 条 ADR（每条含被否决备选与理由）+ 讲解文档 |
-| 方案 · 史诗与故事 | ⬜ 未开始 | 预期 3 史诗 / 14 故事 |
+| 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
 | 实施 · 源码与测试 | ⬜ 未开始 | — |
 | 复盘与交付 | ⬜ 未开始 | — |
 
@@ -56,13 +56,14 @@ cinema-seat/
 │       ├── prds/prd-cinema-seat-2026-12-10/
 │       │   ├── prd.md               ✅ FR-1~14 / NFR-1~5
 │       │   └── .memlog.md           ✅
-│       └── architecture/architecture-cinema-seat-2026-12-10/
-│           ├── ARCHITECTURE-SPINE.md    ✅ 5 条 ADR + 不变量
-│           ├── architecture-overview.html ✅ 讲解文档
-│           └── .memlog.md               ✅
-├── decision-log.md          ✅ 人机决策日志（26 条，其中 18 条否决/实质修改）
+│       ├── architecture/architecture-cinema-seat-2026-12-10/
+│       │   ├── ARCHITECTURE-SPINE.md    ✅ 5 条 ADR + 不变量
+│       │   ├── architecture-overview.html ✅ 讲解文档
+│       │   └── .memlog.md               ✅
+│       └── epics.md                 ✅ 3 史诗 / 14 条故事（FR→ADR→故事→冲刺 全标注）
+├── decision-log.md          ✅ 人机决策日志（30 条，其中 21 条否决/实质修改）
 ├── retrospective.md         ⬜ 复盘报告（待实验 A 完成）
-├── sprint-status.yaml       ⬜ 冲刺状态（待填入故事）
+├── sprint-status.yaml       ⬜ 冲刺状态（故事已就绪，待填入流转）
 └── docs/                    ⬜ 待建：ai-sessions/ 存放各工作流会话记录
 ```
 
