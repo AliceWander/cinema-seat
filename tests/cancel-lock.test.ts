@@ -215,7 +215,7 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
     expect(await statusOf(seatId)).toBe('locked');
   });
 
-  it('重复取消同一把锁返回 409，且不把已释放的锁记录改写第二次', async () => {
+  it('连续两次取消：第一次 200，第二次 409「未被锁定」（非幂等 204，钉住该口径）', async () => {
     const id = showId;
     if (id === null) throw new Error('测试夹具未就绪');
 
@@ -233,6 +233,7 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
 
     expect(again.status).toBe(409);
     expect(again.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
+    expect(again.body.error.message).toMatch(/未被锁定/);
 
     const after = await prisma.lock.findFirst({
       where: { seatId },
@@ -315,7 +316,7 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
     }
   });
 
-  it('取消与锁座并发交错：A 的锁必被放开，座位终态与 B 的成败一致', async () => {
+  it('取消与锁座并发交错：至少一方推进，终态与其一致，不出现半态', async () => {
     const id = showId;
     if (id === null) throw new Error('测试夹具未就绪');
 
@@ -328,43 +329,57 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
       postLock(id, seatId, CLIENT_B),
     ]);
 
-    // A 手里的锁始终有效（座位一直是 locked），所以取消一定成功。
-    expect(cancelled.status).toBe(200);
+    // A 可能成为死锁的牺牲者（映射为可重试的 409），所以不断言「A 必 200」。
+    expect([200, 409]).toContain(cancelled.status);
     expect([201, 409]).toContain(locked.status);
 
     const active = await activeLockOf(seatId);
+    const seatStatus = await statusOf(seatId);
+
+    if (cancelled.status === 200) {
+      // 取消成功了：座位此刻不该还挂在 A 名下（可能已被 B 抢走，也可能空着）。
+      expect(active.some((lock) => lock.holderId === CLIENT_A)).toBe(false);
+      expect(active.length).toBe(seatStatus === 'locked' ? 1 : 0);
+    } else {
+      // A 被冲突挡回：事务回滚，锁仍在 A 名下、座位仍 locked，观众重试即可。
+      expect(seatStatus).toBe('locked');
+      expect(active).toHaveLength(1);
+      expect(active[0]?.holderId).toBe(CLIENT_A);
+    }
+
     if (locked.status === 201) {
       // B 赢了：座位锁在 B 手上，且只有这一条有效锁。
+      expect(seatStatus).toBe('locked');
       expect(active).toHaveLength(1);
       expect(active[0]?.holderId).toBe(CLIENT_B);
       expect(active[0]?.id).toBe((locked.body as { lock: { id: number } }).lock.id);
-      expect(await statusOf(seatId)).toBe('locked');
-    } else {
-      // B 撞了 409：座位已放开且无人持锁，B 可以立刻重试。
-      expect(active).toHaveLength(0);
-      expect(await statusOf(seatId)).toBe('available');
-      expect((await postLock(id, seatId, CLIENT_B)).status).toBe(201);
     }
+
+    // 至少一方推进：A 放开或 B 抢到，总有一方不是「什么都没变」。
+    expect(cancelled.status === 200 || locked.status === 201).toBe(true);
 
     // 任何分支下都不允许出现「座位 locked 却无有效锁」或「座位 available 却挂着有效锁」。
     const finalActive = await activeLockOf(seatId);
     expect(finalActive.length).toBe((await statusOf(seatId)) === 'locked' ? 1 : 0);
   });
 
-  it('死锁 / 写冲突映射为可重试的 409，而不是以 500 暴露', async () => {
+  it('死锁 / 写冲突 / 事务与连接池超时都映射为可重试的 409，而不是以 500 暴露', async () => {
     const id = showId;
     if (id === null) throw new Error('测试夹具未就绪');
 
     const seatId = await makeSeat(id);
     expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
 
-    // 真造死锁要靠两条事务反向抢行锁，慢且不稳；这里只验证「驱动层抛出的这两类错误码」
+    // 真造死锁要靠两条事务反向抢行锁，慢且不稳；这里只验证「驱动层抛出的这些错误」
     // 会被映射成 409（判定逻辑本身由上面那些真库用例覆盖）。
+    const known = (code: string, message: string) =>
+      new Prisma.PrismaClientKnownRequestError(message, { code, clientVersion: 'test' });
     const conflicts: unknown[] = [
-      new Prisma.PrismaClientKnownRequestError('write conflict', {
-        code: 'P2034',
-        clientVersion: 'test',
-      }),
+      known('P2034', 'Transaction failed due to a write conflict or a deadlock'),
+      known('P2028', 'Transaction API error: Transaction already closed'),
+      known('P2024', 'Timed out fetching a new connection from the connection pool'),
+      // P2010（raw query failed）不在结构化白名单里，但 message 带 SQLSTATE 时仍要识别。
+      known('P2010', 'Raw query failed. Code: `40P01`. Message: `deadlock detected`'),
       new Error('deadlock detected (40P01)'),
     ];
 
@@ -373,7 +388,7 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
       try {
         const response = await deleteLock(id, seatId, CLIENT_A);
 
-        expect(response.status).toBe(409);
+        expect(response.status, String((conflict as Error).message)).toBe(409);
         expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
         expect(response.body.error.message).toMatch(/重试/);
       } finally {
@@ -383,6 +398,35 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
 
     // 冲突后锁仍在（事务回滚），观众重试即可。
     expect((await activeLockOf(seatId))[0]?.holderId).toBe(CLIENT_A);
+  });
+
+  it('座位 available 却挂着他人有效锁：不算「解别人的锁」，返回 409「未被锁定」且不动那条锁', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    // 账本与状态分叉的极端态：座位已放开，但别人的锁记录还没置 released_at。
+    const seatId = await makeSeat(id, 'available');
+    await prisma.lock.create({
+      data: {
+        seatId,
+        showId: id,
+        holderId: CLIENT_B,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+
+    const response = await deleteLock(id, seatId, CLIENT_A);
+
+    // 判定口径是座位状态优先：座位本来就没锁住，不存在「解别人的锁」这回事，
+    // 403 只用于「座位确实锁着、但锁不在你名下」。
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
+    expect(response.body.error.message).toMatch(/未被锁定/);
+
+    const locks = await activeLockOf(seatId);
+    expect(locks).toHaveLength(1);
+    expect(locks[0]?.holderId).toBe(CLIENT_B);
+    expect(await statusOf(seatId)).toBe('available');
   });
 
   it('账本与状态分叉（座位 available 却挂着自己的有效锁）返回 409「未被锁定」，整事务回滚不留半态', async () => {
@@ -543,6 +587,22 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
 
     expect(await activeLockOf(seatId)).toHaveLength(1);
     expect(await statusOf(seatId)).toBe('locked');
+  });
+
+  it('X-Client-Id 恰好 64 字符（边界内）放行：200，座位回到 available', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const boundaryClient = 'x'.repeat(64);
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, boundaryClient)).status).toBe(201);
+
+    const response = await deleteLock(id, seatId, boundaryClient);
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ seat: { id: seatId, status: 'available' } });
+    expect(await statusOf(seatId)).toBe('available');
+    expect(await activeLockOf(seatId)).toHaveLength(0);
   });
 
   it('seatId 非整数返回 400 且不触达 DB', async () => {

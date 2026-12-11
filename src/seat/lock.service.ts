@@ -89,23 +89,39 @@ export interface CancelLockView {
  * 取消自己的持锁：座位立即回到 available，别人下一毫秒就能锁（新需求）。
  *
  * 判定口径与锁座一致 —— 仍然只由数据库说话，进程内没有任何互斥：
- * 1. **成功判定只看一条 SQL**：`UPDATE lock SET released_at = now() WHERE seat_id=? AND show_id=?
- *    AND holder_id=? AND released_at IS NULL` 影响行数 >= 1。别人持锁时影响 0 行、且**没有任何写入**，
- *    所以 403 不可能留下副作用；同一 holder 并发两次取消，也只有一条会赢（另一条 0 行 → 409）。
- * 2. 赢下账本之后才走状态机 `locked → available`（`transitionSeat`）；它返回 false 时整事务回滚，
+ * 1. **成功判定只看一条 SQL**：`UPDATE lock SET released_at = <应用进程时间>
+ *    WHERE seat_id=? AND show_id=? AND holder_id=? AND released_at IS NULL` 影响行数 >= 1。
+ *    别人持锁时影响 0 行、且**没有任何写入**，所以 403 不可能留下副作用；同一 holder 并发两次取消，
+ *    也只有一条会赢（另一条 0 行 → 409）。
+ *    时间取进程内的 `new Date()`，不是 SQL `now()`：与 `lockSeat` 写 `expiresAt` 用同一个应用时钟
+ *    （ADR-2），回收扫描与剩余时长也按它比较；改用库时钟会让两套时钟在机器间漂移时各执一词。
+ *    `released_at` 只是记账，不参与有效性判定。
+ * 2. `>= 1` 能成立，是因为同一座位同一场次至多一条「未释放」的锁 —— 由迁移里的偏唯一索引
+ *    `UNIQUE (seat_id, show_id) WHERE released_at IS NULL` 物理保证
+ *    （`prisma/migrations/20261211034244_add_seat_lock/migration.sql`，Prisma schema 表达不了，手工声明）。
+ *    写成 >= 而不是 == 1，是为了库被外部改脏（多出第二条有效锁）时仍能放开，而不是报「没有可取消的锁」。
+ * 3. 赢下账本之后才走状态机 `locked → available`（`transitionSeat`）；它返回 false 时整事务回滚，
  *    不留「锁已释放、座位仍锁死」或反向的半态。
- * 3. 判定之外的补读（seat / lock）只决定**失败原因的归属**：该报 404、403 还是 409，以及 409 的哪句文案。
+ * 4. 判定之外的补读（seat / lock）只决定**失败原因的归属**：该报 404、403 还是 409，以及 409 的哪句文案。
  *    它不参与成功与否的判定，也不保证「补读到的原因」与判定那一刻完全同一（并发下座位可能刚好被别人
  *    锁走或刚被回收）；因此这里刻意不提高隔离级别，读到已经变化的原因是允许的，只是文案可能偏旧。
+ *
+ * 索引：账本查询的等值条件 (seat_id, show_id) + `released_at IS NULL` 正好被上面那条偏唯一索引覆盖，
+ * 至多命中 1 行；holder_id 只是这一行上的残差过滤，不需要为它单独建索引（本次未新增迁移）。
  *
  * 座位不存在或属于别的场次一律 404（不泄漏别的场次里这把座位锁在谁手上）。
  * 不对 `expires_at` 设门槛：已到期但扫描器尚未回收的锁仍是「本人名下的锁」，
  * 允许观众主动放开比让他干等更符合需求；置 released_at 只是账本记账，不影响 ADR-2 的有效性口径。
  *
+ * 重复取消：同一 holder 第二次 DELETE 命中 0 行 → 409 SEAT_NOT_AVAILABLE（「未被锁定」），不做幂等
+ * 204。这是刻意的：需求只规定了「解别人的锁 403」，自己的重复取消未定；与锁座「同一 holder 重复锁同座
+ * 409」保持同口径，避免同一资源上并存两套「重试算成功」的语义。
+ *
  * 加锁顺序是 lock → seat，与 `lockSeat` 的 seat → lock 相反。不为此调换顺序：先改座位状态就得在
  * 「是不是本人」还没判出来时白写一次 seat，而这个写是必须回滚的。两个方向的重叠窗口只出现在同一座位
  * 的并发取消/锁座上，且 lockSeat 的跃迁要求 `status='available'` —— 只要座位还是 locked，它就拿不到
- * 新锁。真的撞上死锁（P2034 / 40P01）时按可重试冲突映射为 409，而不是让它以 500 暴露。
+ * 新锁。真的撞上死锁 / 事务超时（P2034 / P2028 / P2024 / 40P01）时按可重试冲突映射为 409，
+ * 而不是让它以 500 暴露。
  */
 export async function cancelLock(
   showId: number,
@@ -159,15 +175,23 @@ export async function cancelLock(
       },
     );
   } catch (error) {
-    // 死锁 / 写冲突是并发下可重试的 409，不是 500。
+    // 死锁 / 写冲突 / 事务与连接池超时都是并发下可重试的 409，不是 500。
     if (isRetryableConflict(error)) throw concurrentConflict();
     throw error;
   }
 }
 
-/** Prisma P2034（写冲突/事务重试）与 PostgreSQL 40P01（deadlock_detected）。 */
+/** 事务级并发/容量冲突：Prisma P2034（写冲突）、P2028（事务超时）、P2024（连接池等待超时）。 */
+const RETRYABLE_CONFLICT_CODES = new Set(['P2034', 'P2028', 'P2024']);
+
+/**
+ * 可重试 → true。先按结构化码判定；结构化码没命中时**不直接否定**，退回文案匹配 ——
+ * 驱动把 SQLSTATE 塞在 message 里（如 `P2010` 包裹的 `40P01 deadlock detected`）时仍能识别。
+ */
 function isRetryableConflict(error: unknown): boolean {
-  if (error instanceof Prisma.PrismaClientKnownRequestError) return error.code === 'P2034';
+  if (error instanceof Prisma.PrismaClientKnownRequestError && RETRYABLE_CONFLICT_CODES.has(error.code)) {
+    return true;
+  }
   const message = error instanceof Error ? error.message : '';
   return message.includes('40P01') || message.includes('deadlock detected');
 }
