@@ -43,4 +43,19 @@ export const config = {
    * 由它负责；ADR-2 定死 1s，不做环境变量可调。
    */
   lockSweepIntervalMs: 1000,
+  /**
+   * 回收的**单批**大小：一轮会在 `lockSweepIntervalMs` 内反复取批直到排空，
+   * 批大小只决定「每批查多少行」，不决定轮长（轮长由上面的周期封顶）。
+   */
+  lockSweepBatchSize: 100,
+  /**
+   * 回收单条的事务预算（毫秒），同时用作 `maxWait` 与 `timeout`：最坏一条 ≈ 2 × 该值。
+   * 取 500 → 最坏一条 1s，既在 NFR-2 的 5s 回收上限内，也短于关停时对扫描器的 3s 停等上限。
+   */
+  lockSweepReleaseTimeoutMs: 500,
+  /**
+   * 回收失败/跳过的锁的跨轮退避（毫秒）：到期回收是后台任务，坏行不该每拍重试一次。
+   * 只作用于「这一条已经失败」的调度，**不改变正常锁的时效**（正常锁仍在一个扫描周期内回收）。
+   */
+  lockSweepRetryBackoffMs: 30_000,
 } as const;

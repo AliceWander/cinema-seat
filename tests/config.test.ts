@@ -32,4 +32,17 @@ describe('config', () => {
     // lock-timeout 用例拿它当上界，这里漂移会让那条时效断言一起放宽。
     expect(config.lockSweepIntervalMs).toBe(1000);
   });
+
+  it('每批扫描条数与单条释放预算钉死（lock-timeout 的上界断言依赖它们）', () => {
+    // 批次大小是「一轮最多推进多少条」的上界；释放预算是单条事务的 maxWait/timeout。
+    // 两个值漂大都会让 lock-timeout 里「一轮没扫完就停」类断言失去意义。
+    expect(config.lockSweepBatchSize).toBe(100);
+    expect(config.lockSweepReleaseTimeoutMs).toBe(500);
+  });
+
+  it('失败/跳过的重试退避钉在 30 秒（不是「下一拍重试」）', () => {
+    // 退避时长决定坏行多久后重新入队；用例靠「时钟前推 31s」验证它确实生效，
+    // 这里漂移会让那条用例变成空转。
+    expect(config.lockSweepRetryBackoffMs).toBe(30_000);
+  });
 });

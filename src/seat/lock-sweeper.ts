@@ -15,38 +15,18 @@ import { transitionSeat } from './seat-state';
  * 3. **成功判据全在 DB**：账本条件更新影响 1 行 **且** `transitionSeat(locked→available)` 返回 true，
  *    两步同一事务；任一不成立整条回滚。进程内没有任何锁参与正确性判定。
  *
+ * **时效口径**：正常锁的回收只由 `config.lockSweepIntervalMs`（1s 周期）与总预算决定 ——
+ * 单批单条的正常路径在「到期点 + 一个周期」内完成。`config.lockSweepRetryBackoffMs`（30s）
+ * **只**用于「这一条已经失败或跳过」的坏行，避免它每拍重试一次吃掉整轮预算；
+ * 它不改变任何正常锁的回收时效。
+ *
  * **依赖 1.2 的偏唯一索引 `UNIQUE (seat_id, show_id) WHERE released_at IS NULL`**：
  * 「同一座位至多一条未释放锁」是这里「置位这条锁 → 座位回 available」不会误放别人锁的前提。
  * 若该约束被降级成普通索引或删掉，同一座位可能并存两条未释放锁，本函数会凭其中一条
  * 把另一条仍有效的锁所对应的座位放回可选 —— 那正是 FR-2 / NFR-1 要禁止的超售。
- */
-
-/**
- * 单批取多少条。**批次大小与时效现在是耦合的**：一轮会在总预算
- * （`config.lockSweepIntervalMs`，见 `sweepExpiredLocks`）内反复取批直到排空，
- * 批大小只决定「每批查多少行」，轮长由预算封顶，不再由「批大小 × 单条预算」决定。
- */
-const SWEEP_BATCH_LIMIT = 100;
-
-/**
- * 单条回收的事务预算。到期回收是后台任务：一条卡死的行（被长事务占着）不值得拖住整轮，
- * 宁可本拍放弃它、下一拍重试 —— 所以预算压得比锁座（3s/5s）更紧。
  *
- * 取 500ms / 500ms（最坏一条 1s）：这样「轮首一拍 + 最坏一条」≈ 2s，既在 NFR-2 的 5s 回收上限之内，
- * 也短于 `src/server.ts` 关停时对扫描器的 3s 停等上限 —— 否则 shutdown 会必然放弃等待。
- * 最坏一条 1s，仍在 1s 预算内被 break 收手：预算到点后不再启动新的一条，剩余留给下一拍。
+ * 批大小、单条事务预算、退避时长都是时效/资源参数，集中放在 `src/shared/config.ts`（ADR-2）。
  */
-const RELEASE_MAX_WAIT_MS = 500;
-const RELEASE_TIMEOUT_MS = 500;
-
-/**
- * 失败锁的跨轮退避：同一条锁失败后 30s 内不再取。
- *
- * 纯调度手段，**不参与正确性**（正确性仍只由账本条件更新与状态机判定）：没有它时，
- * 一条卡死的锁每轮都排在最前、吃掉整轮预算，后面的到期座位被无限顺延。
- * 退避时刻用扫描时钟（注入 `now` 时同源），所以测试可以「把时钟拨过 30s」而不真等。
- */
-const RETRY_BACKOFF_MS = 30_000;
 
 export interface SweepSummary {
   /** 本轮真正尝试处理过的条数（跨批累加；因预算没轮到的不算）。 */
@@ -55,7 +35,7 @@ export interface SweepSummary {
   released: number;
   /** 只置了账本 `released_at`、没动座位的条数（孤儿锁 / 已售座位 / 座位已删）。 */
   ledgerOnly: number;
-  /** 账本已被他人改掉、或状态机没赢下跃迁 —— 本轮跳过，不计错误。 */
+  /** 账本已被他人改掉、或状态机没赢下跃迁 —— 本轮跳过，计入退避。 */
   skipped: number;
   /** 单条抛错的条数（已 warn，不影响同轮其他锁）。 */
   failed: number;
@@ -69,7 +49,7 @@ export interface SweepOptions {
    * 长轮里中途到期的锁不必再等一整轮）。默认每批取进程时间。
    */
   now?: Date | (() => Date);
-  /** 单批取多少条（不是单轮上限），默认 `SWEEP_BATCH_LIMIT`；非有限数或小于 1 会被钳到合法值。 */
+  /** 单批取多少条（不是单轮上限），默认 `config.lockSweepBatchSize`；非有限数或小于 1 会被钳到合法值。 */
   limit?: number;
   /** 本轮总预算（毫秒），默认 `config.lockSweepIntervalMs`；非有限数回落到默认值。 */
   budgetMs?: number;
@@ -119,8 +99,7 @@ class ReleaseAborted extends Error {}
  * 删场次不会级联删锁）。它只用来**决定要不要调状态机**，不承担正确性：
  * 真正的互斥由账本条件更新与 `transitionSeat` 的 `WHERE status='locked'` 判定。
  *
- * 返回值里不带日志：`ledger-only` 的 warn 由调用方在事务**提交之后**记，
- * 否则提交失败会留下一条「已清账本」的假日志。
+ * 返回值里不带日志：warn 由调用方在事务**提交之后**记，否则提交失败会留下「已清账本」的假日志。
  */
 async function releaseExpiredLock(
   lock: ExpiredLock,
@@ -147,20 +126,20 @@ async function releaseExpiredLock(
             to: 'available',
           });
 
-          // 状态机没赢（并发下座位已被改走）：回滚账本置位，本轮跳过，不计错误。
+          // 状态机没赢（并发下座位已被改走，或 show_id 与座位不符的坏行）：回滚账本置位，本轮跳过。
           if (!moved) throw new ReleaseAborted(`座位 ${lock.seatId} 已不在 locked`);
           return { kind: 'released' } as const;
         }
 
-        // 座位不在 locked 时不强改状态：
-        // - available：孤儿锁（种子数据 / 历史遗留），只清账本；
-        // - sold：已售座位挂着一把到期锁，绝不能把已售打回可选，只清账本；
+        // 座位不在 locked 时不强改状态（三种情况用不同的 warn 文案，见 `ledgerOnlyWarning`）：
+        // - available：孤儿锁（种子数据 / 历史遗留）；
+        // - sold：已售座位挂着一把到期锁（数据不一致），绝不能把已售打回可选；
         // - 座位已不存在：同样只清账本，让账本收敛（否则这类行会长期占据批次队首）。
         return { kind: 'ledger-only', seatStatus } as const;
       },
       {
-        maxWait: RELEASE_MAX_WAIT_MS,
-        timeout: RELEASE_TIMEOUT_MS,
+        maxWait: config.lockSweepReleaseTimeoutMs,
+        timeout: config.lockSweepReleaseTimeoutMs,
         // 与锁座同源：判定依赖「对方提交后重新求值 WHERE」。
         isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
       },
@@ -181,7 +160,25 @@ async function loadSeatStatuses(batch: ExpiredLock[]): Promise<Map<number, SeatS
   return new Map(seats.map((seat) => [seat.id, seat.status]));
 }
 
-/** 失败锁的退避表（lockId → 可重试时刻的毫秒值）。进程内状态，只影响调度，不影响正确性。 */
+/**
+ * `ledger-only` 的 warn 文案：三种情况分开写 —— 已售座位挂到期锁是**数据不一致**，
+ * 与「种子数据里的孤儿锁」不是一回事，合并成一句会让人分不清该修数据还是修代码。
+ */
+function ledgerOnlyWarning(lock: ExpiredLock, seatStatus: SeatStatus | null): string {
+  const head = `[sweeper] 锁 ${lock.id}（座位 ${lock.seatId}）已到期，`;
+  if (seatStatus === null) {
+    return `${head}但座位已删除，只置 released_at，不改座位状态`;
+  }
+  if (seatStatus === 'sold') {
+    return `${head}但座位已售（已售座位不该有未释放锁，属数据不一致），只置 released_at，不改座位状态`;
+  }
+  return `${head}但座位本就是 available（孤儿锁），只清账本，不调状态机`;
+}
+
+/**
+ * 失败 / 跳过锁的退避表（lockId → 可重试时刻的毫秒值）。
+ * 进程内状态，只影响调度，不参与正确性判定。
+ */
 const retryAfterByLockId = new Map<number, number>();
 
 /**
@@ -189,9 +186,9 @@ const retryAfterByLockId = new Map<number, number>();
  *
  * - `now` 每取一批重取一次：长轮里中途到期的锁不必再等一整轮；注入固定值时它保持固定。
  * - 总预算默认 `config.lockSweepIntervalMs`：到点就不再启动新的回收，把剩余留给下一拍
- *   （`hasMore` 置位）。一条已在跑的事务收不了手，所以最坏轮长 ≈ 预算 + 单条事务预算。
- * - 本轮 `failed` / `skipped` 的 id 会从后续批次里排除（成功回收的行已因账本置位消失）；
- *   `failed` 的行还会进入跨轮退避（`RETRY_BACKOFF_MS`）。
+ *   （`hasMore` 置位）。预算检查放在取批**之前**：预算为 0 的轮不该还发空查询。
+ * - `failed` / `skipped` 的行进入跨轮退避（`config.lockSweepRetryBackoffMs`），
+ *   退避中的 id 从查询里排除 —— 否则坏行每拍重试一次、吃掉整轮预算。
  *
  * 查询本身抛错时**整轮放弃**（异常向上抛，由 `tick` warn 后等下一拍），
  * 因为「这一轮看到的到期集合」已不可信，继续逐条处理只会制造更难排查的半态。
@@ -199,23 +196,26 @@ const retryAfterByLockId = new Map<number, number>();
  */
 export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<SweepSummary> {
   // 钳到 >= 1：`take: 0` 一条都不取（到期锁永远饿死），负数在 Prisma 里是「从尾部取」，
-  // 会把最早到期的那条挤出批次。NaN / Infinity 会让 take 直接抛错或让 deadline 变成 NaN，同样兜住。
-  const rawLimit = options.limit ?? SWEEP_BATCH_LIMIT;
+  // 会把最早到期的那条挤出批次。NaN / Infinity 会让 take 直接抛错或让预算变成 NaN，同样兜住。
+  const rawLimit = options.limit ?? config.lockSweepBatchSize;
   const batchSize = Number.isFinite(rawLimit)
     ? Math.max(1, Math.trunc(rawLimit))
-    : SWEEP_BATCH_LIMIT;
+    : config.lockSweepBatchSize;
 
   const rawBudget = options.budgetMs ?? config.lockSweepIntervalMs;
   const budgetMs = Number.isFinite(rawBudget)
     ? Math.max(0, rawBudget)
     : config.lockSweepIntervalMs;
-  const deadline = Date.now() + budgetMs;
 
   const source = options.now;
-  const readNow = (): Date => {
-    if (typeof source === 'function') return source();
-    return source ?? new Date();
-  };
+  const readNow = (): Date => (typeof source === 'function' ? source() : (source ?? new Date()));
+
+  // 预算用**注入时钟的差值**衡量，不用 `Date.now()` + 固定 deadline：
+  // 一是与到期判定同一个时钟源（测试注入固定 now 时行为可复现）；
+  // 二是系统时钟回拨时 `now - startedAt` 只会变小（本轮不因预算收手），
+  //    而墙钟 deadline 在回拨后会「恒已过期」，扫描直接停摆。
+  const startedAtMs = readNow().getTime();
+  const overBudget = (atMs: number): boolean => atMs - startedAtMs >= budgetMs;
 
   const summary: SweepSummary = {
     scanned: 0,
@@ -225,21 +225,25 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
     failed: 0,
     hasMore: false,
   };
-  // 本轮 failed / skipped 的 id：这些行不会因账本置位而消失，不排除就会被同一轮反复取到。
-  const retryIds: number[] = [];
 
   for (;;) {
     const now = readNow();
     const nowMs = now.getTime();
+
+    // 预算到点：连取批都不做（预算为 0 的轮不该每拍还发两次空查询）。
+    if (overBudget(nowMs)) {
+      summary.hasMore = true;
+      break;
+    }
 
     // 清掉已过退避期的记录，避免 Map 无界增长。
     for (const [lockId, retryAt] of retryAfterByLockId) {
       if (retryAt <= nowMs) retryAfterByLockId.delete(lockId);
     }
 
-    // 只排除「本轮失败/跳过」与「退避中」的 id。成功回收的行已因 released_at 置位不会再被取到，
-    // 把它们也塞进 notIn 只会让绑定参数随批数膨胀。
-    const excluded = [...retryIds, ...retryAfterByLockId.keys()];
+    // 退避中的 id 不取：失败 / 跳过的行不会因账本置位而消失，不排除就会被同一轮（和下一轮）
+    // 反复取到；成功回收的行则已因 `released_at` 置位自然消失，不需要进这个列表。
+    const excluded = [...retryAfterByLockId.keys()];
 
     const batch: ExpiredLock[] = await prisma.lock.findMany({
       where: {
@@ -259,7 +263,7 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
 
     for (const lock of batch) {
       // 到点就不再启动新的一条：剩余留给下一拍，而不是把这一轮拖长。
-      if (Date.now() >= deadline) {
+      if (overBudget(readNow().getTime())) {
         summary.hasMore = true;
         break;
       }
@@ -275,27 +279,22 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
 
         if (outcome.kind === 'released') {
           summary.released += 1;
-          retryAfterByLockId.delete(lock.id);
         } else if (outcome.kind === 'skipped') {
           summary.skipped += 1;
-          retryIds.push(lock.id);
+          // 账本被他人改动的那类会自然消失，退避无害；状态机没赢的类型（如 show_id 与座位不符
+          // 的坏行）会一直留在待回收集合里，退避是防止它每拍重试的唯一手段。
+          retryAfterByLockId.set(lock.id, nowMs + config.lockSweepRetryBackoffMs);
         } else {
           summary.ledgerOnly += 1;
-          retryAfterByLockId.delete(lock.id);
           // 事务已提交才记这条 warn（提交失败会走下面的 catch）。
-          console.warn(
-            `[sweeper] 锁 ${lock.id}（座位 ${lock.seatId}）已到期，但座位状态为 ` +
-              `${outcome.seatStatus ?? '已删除'}，只置 released_at，不改座位状态`,
-          );
+          console.warn(ledgerOnlyWarning(lock, outcome.seatStatus));
         }
       } catch (error) {
         summary.failed += 1;
-        retryIds.push(lock.id);
-        // 失败锁退避：否则它每轮都排在最前、吃光预算，其余到期座位被永久顺延。
-        retryAfterByLockId.set(lock.id, nowMs + RETRY_BACKOFF_MS);
+        retryAfterByLockId.set(lock.id, nowMs + config.lockSweepRetryBackoffMs);
         console.warn(
           `[sweeper] 回收锁 ${lock.id}（座位 ${lock.seatId}）失败，本拍跳过，` +
-            `${RETRY_BACKOFF_MS / 1000}s 后再试`,
+            `${config.lockSweepRetryBackoffMs / 1000}s 后再试`,
           error,
         );
       }
@@ -303,10 +302,19 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
 
     if (summary.hasMore) break;
     if (batch.length < batchSize) break; // 不足一批 = 已排空
-    if (Date.now() >= deadline) {
+    if (overBudget(readNow().getTime())) {
       summary.hasMore = true;
       break;
     }
+  }
+
+  // 跳过汇总成一条（不逐条刷）：否则坏行（如 show_id 与座位不符）既无日志也无退避，
+  // 每秒重试一次且完全不可见。
+  if (summary.skipped > 0) {
+    console.warn(
+      `[sweeper] 本轮跳过 ${summary.skipped} 条到期锁（账本已被他人改动，或状态机未赢下跃迁，` +
+        `例如 show_id 与座位不符），${config.lockSweepRetryBackoffMs / 1000}s 内不再重试`,
+    );
   }
 
   return summary;
@@ -355,8 +363,6 @@ function tick(clock: () => Date): void {
       // 传函数而不是 `clock()`：`sweepExpiredLocks` 每取一批求值一次，
       // 长轮里中途到期的锁不必再等一整轮（整轮固定同一时刻会让「每批重取」形同虚设）。
       const summary = await sweepExpiredLocks({ now: clock });
-      // `skipped` 也要打：整轮全是 skipped 时（例如锁一直被他人抢先）一条日志都没有的话，
-      // 永久跳过的锁就完全不可观测。
       if (
         summary.released > 0 ||
         summary.ledgerOnly > 0 ||
@@ -405,8 +411,9 @@ export function startLockSweeper(options: LockSweeperOptions = {}): void {
  * 停扫描并等待在途那一轮收尾 —— 调用方（`shutdown`）随后会 `prisma.$disconnect()`，
  * 若还有一轮在跑，会在断开后拿到「连接已关闭」的伪错误。
  *
- * 注意：它**不设上限**，在途轮卡在行锁上时会一直等（单条事务预算 2s，但一条已经在跑的
- * 事务收不了手）。调用方若不能无限等，需要自己加超时。
+ * 注意：它**不设上限**；在途轮卡在行锁上时会一直等（单条事务预算见
+ * `config.lockSweepReleaseTimeoutMs`，但一条已经在跑的事务收不了手）。
+ * 调用方若不能无限等，需要自己加超时（`src/server.ts` 就是 3s）。
  */
 export async function stopLockSweeper(): Promise<void> {
   if (timer !== null) {
