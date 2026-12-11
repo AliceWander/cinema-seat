@@ -7,6 +7,7 @@ export const ErrorCodes = {
   SHOW_NOT_FOUND: 'SHOW_NOT_FOUND',
   SEAT_NOT_FOUND: 'SEAT_NOT_FOUND',
   SEAT_NOT_AVAILABLE: 'SEAT_NOT_AVAILABLE',
+  NOT_LOCK_HOLDER: 'NOT_LOCK_HOLDER',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -58,6 +59,31 @@ export function seatNotFound(seatId: number, showId: number): AppError {
 export function seatNotAvailable(failedStatus: 'available' | 'locked' | 'sold'): AppError {
   const reason =
     failedStatus === 'sold' ? '该座位已售出，请选择其他座位' : '该座位已被他人锁定，请选择其他座位';
+  return new AppError(ErrorCodes.SEAT_NOT_AVAILABLE, 409, reason);
+}
+
+/**
+ * 取消锁：该座位的有效锁挂在别人名下（403）。
+ * 文案不回显 holderId —— 「谁锁的」不还给调用方，只告诉他自己没有这个权限。
+ */
+export function notLockHolder(seatId: number): AppError {
+  return new AppError(ErrorCodes.NOT_LOCK_HOLDER, 403, `座位 ${seatId} 不是由你锁定的，无法取消`);
+}
+
+/**
+ * 取消锁：没有「本人名下的有效锁」可取消（409）。
+ * 与 `seatNotAvailable` 分开：一个动作是「锁」（409 表示抢不到），另一个是「取消」（409 表示没得取消），
+ * 文案要让观众立刻知道现在该做什么。`inconsistent` 是账本与座位状态分叉时的兜底。
+ */
+export function seatNotCancellable(
+  failedStatus: 'available' | 'locked' | 'sold' | 'inconsistent',
+): AppError {
+  const reason = {
+    available: '该座位当前未被锁定，无需取消',
+    locked: '该座位没有可取消的有效持锁记录',
+    sold: '该座位已售出，无法取消锁定',
+    inconsistent: '该座位的状态与持锁记录不一致，无法取消',
+  }[failedStatus];
   return new AppError(ErrorCodes.SEAT_NOT_AVAILABLE, 409, reason);
 }
 

@@ -1,0 +1,448 @@
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { createApp } from '../src/app';
+import { prisma } from '../src/shared/db';
+
+/**
+ * 取消锁（DELETE /api/shows/:showId/seats/:seatId/lock）的 I/O 矩阵。
+ *
+ * 与锁座同口径：所有断言都打真库（取消 = 账本置 released_at + 状态机 locked→available，
+ * mock 掉 DB 就等于什么也没验证）。锁一律先经 HTTP 锁座接口建立，而不是直接插行 ——
+ * 这样「取消」面对的是真实运行态，而不是测试自己捏的夹具。
+ */
+const app = createApp();
+
+const CLIENT_A = 'test-client-0001';
+const CLIENT_B = 'test-client-0002';
+
+let showId: number | null = null;
+let otherShowId: number | null = null;
+
+function postLock(targetShowId: number, targetSeatId: number, clientId: string) {
+  return request(app)
+    .post(`/api/shows/${targetShowId}/seats/${targetSeatId}/lock`)
+    .set('X-Client-Id', clientId);
+}
+
+function deleteLock(
+  targetShowId: number,
+  targetSeatId: number,
+  clientId: string | null = CLIENT_A,
+) {
+  const request_ = request(app).delete(
+    `/api/shows/${targetShowId}/seats/${targetSeatId}/lock`,
+  );
+  return clientId === null ? request_ : request_.set('X-Client-Id', clientId);
+}
+
+let seatCounter = 0;
+
+/** 每次现场建座：避免用例之间靠「前面那条用例留下的状态」耦合。 */
+async function makeSeat(
+  targetShowId: number,
+  status: 'available' | 'locked' | 'sold' = 'available',
+): Promise<number> {
+  seatCounter += 1;
+  const seat = await prisma.seat.create({
+    data: {
+      showId: targetShowId,
+      rowLabel: `R${seatCounter}`,
+      colLabel: '1',
+      status,
+    },
+  });
+  return seat.id;
+}
+
+async function activeLockOf(targetSeatId: number) {
+  return prisma.lock.findMany({
+    where: { seatId: targetSeatId, releasedAt: null },
+    select: { id: true, holderId: true, releasedAt: true },
+  });
+}
+
+async function statusOf(targetSeatId: number) {
+  const seat = await prisma.seat.findUnique({
+    where: { id: targetSeatId },
+    select: { status: true },
+  });
+  return seat?.status;
+}
+
+beforeAll(async () => {
+  const show = await prisma.show.create({
+    data: {
+      title: '测试场次 · 取消锁矩阵',
+      screen: '测试厅',
+      startsAt: new Date('2027-09-01T02:00:00.000Z'),
+    },
+  });
+  showId = show.id;
+
+  const other = await prisma.show.create({
+    data: {
+      title: '测试场次 · 取消锁的另一场',
+      screen: '测试厅',
+      startsAt: new Date('2027-09-01T05:00:00.000Z'),
+    },
+  });
+  otherShowId = other.id;
+});
+
+afterAll(async () => {
+  const showIds = [showId, otherShowId].filter((id): id is number => id !== null);
+  if (showIds.length > 0) {
+    // lock 对 seat 没有外键（账本是历史账本），先清锁再清座。
+    await prisma.lock.deleteMany({ where: { showId: { in: showIds } } });
+    await prisma.seat.deleteMany({ where: { showId: { in: showIds } } });
+    await prisma.show.deleteMany({ where: { id: { in: showIds } } });
+  }
+  await prisma.$disconnect();
+});
+
+describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
+  it('取消自己的锁返回 200，座位立刻可选，别人马上就能锁上', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
+
+    const response = await deleteLock(id, seatId, CLIENT_A);
+
+    expect(response.status).toBe(200);
+    const body = response.body as { seat: { id: number; status: string } };
+    // 响应体只说「这个座位回到了可选」，不暴露曾由谁持有。
+    expect(Object.keys(body)).toEqual(['seat']);
+    expect(Object.keys(body.seat).sort()).toEqual(['id', 'status']);
+    expect(body.seat.id).toBe(seatId);
+    expect(body.seat.status).toBe('available');
+
+    // 账本：那条锁被置 released_at，不再算有效锁；座位状态立即回到 available。
+    expect(await activeLockOf(seatId)).toHaveLength(0);
+    expect(await prisma.lock.count({ where: { seatId } })).toBe(1);
+    expect(await statusOf(seatId)).toBe('available');
+
+    // 前端轮询读的座位图必须同步看到它变回可选。
+    const seatMap = await request(app).get(`/api/shows/${id}/seats`);
+    const view = (seatMap.body.seats as { id: number; status: string }[]).find(
+      (item) => item.id === seatId,
+    );
+    expect(view?.status).toBe('available');
+
+    // 需求的核心：放开之后别人立刻就能锁。
+    const next = await postLock(id, seatId, CLIENT_B);
+    expect(next.status).toBe(201);
+    expect(await statusOf(seatId)).toBe('locked');
+    expect((await activeLockOf(seatId))[0]?.holderId).toBe(CLIENT_B);
+  });
+
+  it('解别人的锁返回 403 NOT_LOCK_HOLDER，且锁与座位都不变（原 holder 仍能取消）', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
+
+    const response = await deleteLock(id, seatId, CLIENT_B);
+
+    expect(response.status).toBe(403);
+    expect(response.body).toMatchObject({ error: { code: 'NOT_LOCK_HOLDER' } });
+    // 文案不把「谁锁的」还给调用方。
+    expect(response.body.error.message).toMatch(/不是由你锁定/);
+    expect(JSON.stringify(response.body)).not.toContain(CLIENT_A);
+
+    // 零副作用：锁仍有效、座位仍 locked、released_at 仍为空。
+    const locks = await activeLockOf(seatId);
+    expect(locks).toHaveLength(1);
+    expect(locks[0]?.holderId).toBe(CLIENT_A);
+    expect(locks[0]?.releasedAt).toBeNull();
+    expect(await statusOf(seatId)).toBe('locked');
+
+    // 原 holder 的锁没有被 403 那次尝试动过，取消照常成功。
+    expect((await deleteLock(id, seatId, CLIENT_A)).status).toBe(200);
+    expect(await statusOf(seatId)).toBe('available');
+  });
+
+  it('取消未被锁定的座位返回 409 SEAT_NOT_AVAILABLE「无需取消」，且不写任何行', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+
+    const response = await deleteLock(id, seatId, CLIENT_A);
+
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
+    expect(response.body.error.message).toMatch(/未被锁定/);
+
+    expect(await prisma.lock.count({ where: { seatId } })).toBe(0);
+    expect(await statusOf(seatId)).toBe('available');
+  });
+
+  it('取消已售座位返回 409，文案与「未被锁定」不同，且不写任何行', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id, 'sold');
+
+    const response = await deleteLock(id, seatId, CLIENT_A);
+
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
+    expect(response.body.error.message).toMatch(/已售出/);
+
+    expect(await prisma.lock.count({ where: { seatId } })).toBe(0);
+    expect(await statusOf(seatId)).toBe('sold');
+  });
+
+  it('座位锁定但账本里没有锁记录（种子态）返回 409，且不替谁修数据', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id, 'locked');
+    expect(await prisma.lock.count({ where: { seatId } })).toBe(0);
+
+    const response = await deleteLock(id, seatId, CLIENT_B);
+
+    // 无主之锁：既不能算「别人的锁」（403 会暗示有人持有），也不该被谁悄悄放开。
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
+    expect(response.body.error.message).toMatch(/没有可取消/);
+
+    expect(await prisma.lock.count({ where: { seatId } })).toBe(0);
+    expect(await statusOf(seatId)).toBe('locked');
+  });
+
+  it('重复取消同一把锁返回 409，且不把已释放的锁记录改写第二次', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
+
+    expect((await deleteLock(id, seatId, CLIENT_A)).status).toBe(200);
+    const released = await prisma.lock.findFirst({
+      where: { seatId },
+      select: { id: true, releasedAt: true },
+    });
+    expect(released?.releasedAt).not.toBeNull();
+
+    const again = await deleteLock(id, seatId, CLIENT_A);
+
+    expect(again.status).toBe(409);
+    expect(again.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
+
+    const after = await prisma.lock.findFirst({
+      where: { seatId },
+      select: { id: true, releasedAt: true },
+    });
+    expect(await prisma.lock.count({ where: { seatId } })).toBe(1);
+    expect(after?.id).toBe(released?.id);
+    expect(after?.releasedAt?.toISOString()).toBe(released?.releasedAt?.toISOString());
+    expect(await statusOf(seatId)).toBe('available');
+  });
+
+  it('座位属于另一场次时返回 404 SEAT_NOT_FOUND，且不触碰那边的行', async () => {
+    const id = showId;
+    const otherId = otherShowId;
+    if (id === null || otherId === null) throw new Error('测试夹具未就绪');
+
+    // 这把座位在另一场次里确实被别人锁着：本场次的取消不能借「别人的锁」推断出任何东西。
+    const foreignSeatId = await makeSeat(otherId);
+    expect((await postLock(otherId, foreignSeatId, CLIENT_B)).status).toBe(201);
+
+    const response = await deleteLock(id, foreignSeatId, CLIENT_B);
+
+    expect(response.status).toBe(404);
+    expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_FOUND' } });
+
+    expect(await activeLockOf(foreignSeatId)).toHaveLength(1);
+    expect(await statusOf(foreignSeatId)).toBe('locked');
+  });
+
+  it('座位不存在返回 404 SEAT_NOT_FOUND', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const response = await deleteLock(id, 2_147_483_647, CLIENT_A);
+
+    expect(response.status).toBe(404);
+    expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_FOUND' } });
+  });
+
+  it('账本与状态分叉（座位 available 却挂着自己的有效锁）返回 409，整事务回滚不留半态', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    await prisma.lock.create({
+      data: {
+        seatId,
+        showId: id,
+        holderId: CLIENT_A,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+
+    const response = await deleteLock(id, seatId, CLIENT_A);
+
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
+    expect(response.body.error.message).toMatch(/不一致/);
+
+    // 条件更新命中了锁记录，但 locked→available 跃迁不成立 → 事务整体回滚：
+    // 不能既把 released_at 置上、又把座位状态改错。
+    const locks = await activeLockOf(seatId);
+    expect(locks).toHaveLength(1);
+    expect(locks[0]?.releasedAt).toBeNull();
+    expect(await statusOf(seatId)).toBe('available');
+  });
+
+  it('取消不误伤邻座的锁', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const mine = await makeSeat(id);
+    const others = await makeSeat(id);
+    expect((await postLock(id, mine, CLIENT_A)).status).toBe(201);
+    expect((await postLock(id, others, CLIENT_B)).status).toBe(201);
+
+    expect((await deleteLock(id, mine, CLIENT_A)).status).toBe(200);
+
+    expect(await statusOf(mine)).toBe('available');
+    expect(await statusOf(others)).toBe('locked');
+    expect((await activeLockOf(others))[0]?.holderId).toBe(CLIENT_B);
+    expect(await activeLockOf(mine)).toHaveLength(0);
+  });
+
+  it('缺 X-Client-Id 返回 400 且完全不触达 DB', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
+
+    const spy = vi.spyOn(prisma, '$transaction').mockImplementation((() => {
+      throw new Error('DB 不应被触达');
+    }) as never);
+
+    try {
+      const response = await deleteLock(id, seatId, null);
+
+      expect(response.status).toBe(400);
+      expect(response.body).toMatchObject({ error: { code: 'INVALID_ARGUMENT' } });
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+
+    // 400 不得有副作用：那把锁还在。
+    expect(await activeLockOf(seatId)).toHaveLength(1);
+    expect(await statusOf(seatId)).toBe('locked');
+  });
+
+  it('X-Client-Id 形状非法（太短 / 含空格 / 超长）返回 400，且不释放任何锁', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
+
+    for (const clientId of ['short', 'bad client id', 'x'.repeat(65)]) {
+      const response = await deleteLock(id, seatId, clientId);
+      expect(response.status, clientId).toBe(400);
+      expect(response.body).toMatchObject({ error: { code: 'INVALID_ARGUMENT' } });
+    }
+
+    expect(await activeLockOf(seatId)).toHaveLength(1);
+    expect(await statusOf(seatId)).toBe('locked');
+  });
+
+  it('seatId 非整数返回 400 且不触达 DB', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const spy = vi.spyOn(prisma, '$transaction').mockImplementation((() => {
+      throw new Error('DB 不应被触达');
+    }) as never);
+
+    try {
+      const response = await request(app)
+        .delete(`/api/shows/${id}/seats/abc/lock`)
+        .set('X-Client-Id', CLIENT_A);
+
+      expect(response.status).toBe(400);
+      expect(response.body).toMatchObject({ error: { code: 'INVALID_ARGUMENT' } });
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('showId 非整数返回 400 且不触达 DB', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+
+    const spy = vi.spyOn(prisma, '$transaction').mockImplementation((() => {
+      throw new Error('DB 不应被触达');
+    }) as never);
+
+    try {
+      const response = await request(app)
+        .delete(`/api/shows/abc/seats/${seatId}/lock`)
+        .set('X-Client-Id', CLIENT_A);
+
+      expect(response.status).toBe(400);
+      expect(response.body).toMatchObject({ error: { code: 'INVALID_ARGUMENT' } });
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('同一 holder 并发取消同一把锁：恰 1 个 200、1 个 409，锁只被释放一次', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
+
+    const responses = await Promise.all([
+      deleteLock(id, seatId, CLIENT_A),
+      deleteLock(id, seatId, CLIENT_A),
+    ]);
+
+    const statuses = responses.map((response) => response.status).sort();
+    expect(statuses).toEqual([200, 409]);
+    expect(
+      responses
+        .filter((response) => response.status === 409)
+        .map((response) => (response.body as { error: { code: string } }).error.code),
+    ).toEqual(['SEAT_NOT_AVAILABLE']);
+
+    expect(await prisma.lock.count({ where: { seatId } })).toBe(1);
+    expect(await activeLockOf(seatId)).toHaveLength(0);
+    expect(await statusOf(seatId)).toBe('available');
+  });
+
+  it('A 取消后 B 立刻能锁，C 再解 A... 即 B 的锁被他人取消返回 403（归属随锁转移）', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
+    expect((await deleteLock(id, seatId, CLIENT_A)).status).toBe(200);
+    expect((await postLock(id, seatId, CLIENT_B)).status).toBe(201);
+
+    // 旧 holder 不能拿「我曾经锁过」当权限：现在这把锁属于 B。
+    const response = await deleteLock(id, seatId, CLIENT_A);
+
+    expect(response.status).toBe(403);
+    expect(response.body).toMatchObject({ error: { code: 'NOT_LOCK_HOLDER' } });
+    expect((await activeLockOf(seatId))[0]?.holderId).toBe(CLIENT_B);
+    expect(await statusOf(seatId)).toBe('locked');
+  });
+});

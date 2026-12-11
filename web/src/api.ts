@@ -9,6 +9,8 @@ export const API_ERROR_CODES = {
   SHOW_NOT_FOUND: 'SHOW_NOT_FOUND',
   SEAT_NOT_FOUND: 'SEAT_NOT_FOUND',
   SEAT_NOT_AVAILABLE: 'SEAT_NOT_AVAILABLE',
+  // 取消锁被拒（403）：该座位不是当前 clientId 锁的。本次只加后端接口，界面尚未使用该码。
+  NOT_LOCK_HOLDER: 'NOT_LOCK_HOLDER',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;

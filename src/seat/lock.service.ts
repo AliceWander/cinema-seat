@@ -1,7 +1,7 @@
 import { Prisma } from '../generated/prisma/client';
 import { config } from '../shared/config';
 import { prisma } from '../shared/db';
-import { seatNotAvailable, seatNotFound } from '../shared/errors';
+import { notLockHolder, seatNotAvailable, seatNotCancellable, seatNotFound } from '../shared/errors';
 import { transitionSeat } from './seat-state';
 
 /** 201 的响应体形状：只说「这把锁」，座位图 DTO 不加字段（见 spec 的 Never）。 */
@@ -69,6 +69,72 @@ export async function lockSeat(showId: number, seatId: number, holderId: string)
       maxWait: 3_000,
       timeout: 5_000,
       // 显式声明：判定依赖「对方提交后重新求值 WHERE」，这正是 READ COMMITTED 的语义。
+      isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+    },
+  );
+}
+
+/** 取消锁 200 的响应体：只说明「这把座位回到了可选」，不暴露曾由谁持有。 */
+export interface CancelLockView {
+  seat: { id: number; status: 'available' };
+}
+
+/**
+ * 取消自己的持锁：座位立即回到 available，别人下一毫秒就能锁（新需求）。
+ *
+ * 判定口径与锁座一致 —— 仍然只由数据库说话，进程内没有任何互斥：
+ * 1. 成功判据是「`UPDATE lock SET released_at = now() WHERE seat_id=? AND show_id=? AND holder_id=?
+ *    AND released_at IS NULL` 影响行数 == 1」。别人持锁时影响 0 行、且**没有任何写入**，
+ *    所以 403 不可能留下副作用；同一 holder 并发两次取消，也只有一条会赢（另一条 0 行 → 409）。
+ * 2. 赢下账本之后才走状态机 `locked → available`（`transitionSeat`）；它返回 false（座位已不在
+ *    locked，如账本与状态分叉）就整事务回滚，不留「锁已释放、座位仍锁死」或反向的半态。
+ * 3. 只有 0 行之后才补读 seat / lock，且补读只用于拼 404 / 403 / 409 文案，不参与判定。
+ *
+ * 座位不存在或属于别的场次一律 404（不泄漏别的场次里这把座位锁在谁手上）。
+ * 不对 `expires_at` 设门槛：已到期但扫描器尚未回收的锁仍是「本人名下的锁」，
+ * 允许观众主动放开比让他干等更符合需求；置 released_at 只是账本记账，不影响 ADR-2 的有效性口径。
+ */
+export async function cancelLock(
+  showId: number,
+  seatId: number,
+  holderId: string,
+): Promise<CancelLockView> {
+  return prisma.$transaction(
+    async (tx) => {
+      const releasedAt = new Date();
+
+      const released = await tx.lock.updateMany({
+        where: { seatId, showId, holderId, releasedAt: null },
+        data: { releasedAt },
+      });
+
+      if (released.count === 1) {
+        const freed = await transitionSeat(tx, { seatId, showId, from: 'locked', to: 'available' });
+        if (!freed) throw seatNotCancellable('inconsistent');
+        return { seat: { id: seatId, status: 'available' } };
+      }
+
+      const seat = await tx.seat.findFirst({
+        where: { id: seatId },
+        select: { showId: true, status: true },
+      });
+
+      if (seat === null || seat.showId !== showId) throw seatNotFound(seatId, showId);
+
+      const activeLock = await tx.lock.findFirst({
+        where: { seatId, showId, releasedAt: null },
+        select: { holderId: true },
+      });
+
+      // 本人那条锁在上面的条件更新里没命中，说明这条有效锁不归自己（否则影响行数会是 1）。
+      if (activeLock !== null && activeLock.holderId !== holderId) throw notLockHolder(seatId);
+
+      throw seatNotCancellable(seat.status);
+    },
+    {
+      // 与锁座同一组参数（见 lockSeat）：取消同样必须在 web 端 10s 请求超时之内给出确定答案。
+      maxWait: 3_000,
+      timeout: 5_000,
       isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
     },
   );
