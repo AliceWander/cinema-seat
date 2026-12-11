@@ -38,14 +38,14 @@
   evidence: 1.3 只做了 `rounds / skippedTicks / maxConcurrentRounds / lastRunAt / lastRunDurationMs` 五个统计量，没有暴露入口；`src/app.ts` 的 `/health` 仍是静态 200。Story 3.1（锁座监控）应把「扫描器最后一轮时间」纳入健康判定，否则「到期不回收」只能靠人查库发现。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-1-3-lock-timeout-release.md`
-  status: open
-  summary: 关停时若在途轮正卡在被长事务占住的行上，只靠 3s 放弃等待兜底，没有端到端用例验证「放弃后不会在断连之后再查询」。
-  evidence: `src/server.ts` 的 `shutdown()` 已抽出并可导入，`tests/concurrency/lock-timeout.test.ts` 覆盖了「等到在途轮收尾」与「超时放弃」两条，但都是短事务；真正卡死的场景需要一条持续 >3s 的外部行锁，代价高于收益，故记为遗留。若后续出现 SIGTERM 挂住或「连接已关闭」刷屏，回看本条。
+  status: open（第 4 轮评审后范围缩小）
+  summary: 关停时若在途轮迟迟不收尾，只靠 3s 放弃等待兜底，没有端到端用例验证「放弃后不会在断连之后再查询」。
+  evidence: `src/server.ts` 的 `shutdown()` 已抽出并可导入，`tests/concurrency/lock-timeout.test.ts` 覆盖了「等到在途轮收尾」与「超时放弃」两条。**第 4 轮评审后的变化**：回收事务加了语句级超时（提交 `e526b69`），被行锁阻塞的语句 500ms 就被数据库取消，一条被占住的行已经拖不住一轮，原先「需要一条持续 >3s 的外部行锁」的触发方式不存在了。「超时放弃」那条用例因此改为用一条永不结束的 `stopLockSweeper()` 代表迟迟不收尾的在途轮，只钉住 `shutdown` 自己的上限行为。现实中剩下的触发条件是连接池被占满时扫描查询拿不到连接，这种场景没有做真实注入，本条仍然 open。若后续出现 SIGTERM 挂住或「连接已关闭」刷屏，回看本条。
 
 - source_spec: `_bmad-output/experiments/experiment-A/record.md`
   status: resolved（合并提交 `3be13ea`；三项均已处理，结论见 evidence）
   summary: Story 1.4 的实现（主动取消锁座）封存在 `experiment/baseline-Y`，尚未合并进 `main`；合并时需补三项 Y 组不知情的交付要求。
-  evidence: 已原样合并（`3be13ea`，分支与 tag `experiment-A-Y-sealed` 未改动）。三项处理结果：① README 已补取消接口一览与测试树（`cancel-lock.test.ts`），计数更新为 11 文件 / 118 项。② `tests/cancel-lock.test.ts` **留在 `tests/`，不移入 `tests/concurrency/`**：27 例是一个接口的 I/O 矩阵（400 / 404 / 403 / 409 判定顺序），只有 3 例是交错断言（取消与锁座并发、同一 holder 并发取消、A 取消后 B 立刻锁）；`tests/concurrency/` 按 AGENTS.md 放的是 NFR-1 / NFR-2 的指标级证据（N=100 抢同座、1s 回收时效），1.4 没有对应的 NFR 指标，与 `tests/lock.test.ts` 留在 `tests/` 同一口径。③ 事务预算不同是有意的：`lockSeat` / `cancelLock` 是同步请求，取 `maxWait 3s + timeout 5s`（最坏 8s），上限来自前端 `REQUEST_TIMEOUT_MS = 10_000`，再长就会出现「页面报超时、锁其实已提交」的假失败；并且请求路径确实会在行锁上排队（`tests/concurrency/lock-mutex.test.ts` 有一条用例让外部事务持住座位行 2.5s，锁座请求必须等到它提交后仍返回 201），预算压到 500ms 会把这种正常排队误判成失败。扫描器是后台任务，只处理到期锁，正常情况下无人与它争行，所以取 `config.lockSweepReleaseTimeoutMs = 500`（最坏 1s）：要装进 1s 的轮预算、满足 NFR-2 的回收时延，并短于关停时对扫描器的 3s 停等上限（D-039）。
+  evidence: 已原样合并（`3be13ea`，分支与 tag `experiment-A-Y-sealed` 未改动）。三项处理结果：① README 已补取消接口一览与测试树（`cancel-lock.test.ts`），计数更新为 11 文件 / 118 项。② `tests/cancel-lock.test.ts` **留在 `tests/`，不移入 `tests/concurrency/`**：27 例是一个接口的 I/O 矩阵（400 / 404 / 403 / 409 判定顺序），只有 3 例是交错断言（取消与锁座并发、同一 holder 并发取消、A 取消后 B 立刻锁）；`tests/concurrency/` 按 AGENTS.md 放的是 NFR-1 / NFR-2 的指标级证据（N=100 抢同座、1s 回收时效），1.4 没有对应的 NFR 指标，与 `tests/lock.test.ts` 留在 `tests/` 同一口径。③ 事务预算不同是有意的：`lockSeat` / `cancelLock` 是同步请求，取 `maxWait 3s + timeout 5s`（最坏 8s），上限来自前端 `REQUEST_TIMEOUT_MS = 10_000`，再长就会出现「页面报超时、锁其实已提交」的假失败；并且请求路径确实会在行锁上排队（`tests/concurrency/lock-mutex.test.ts` 有一条用例让外部事务持住座位行 2.5s，锁座请求必须等到它提交后仍返回 201），预算压到 500ms 会把这种正常排队误判成失败。扫描器是后台任务，只处理到期锁，正常情况下无人与它争行，所以取 `config.lockSweepReleaseTimeoutMs = 500`：它同时是等待连接、事务与单条语句的上限，被阻塞的语句 500ms 就被数据库取消，一条回收装得进 1s 的轮预算，满足 NFR-2 的回收时延，并短于关停时对扫描器的 3s 停等上限（D-039）。
 
 以下为 1.4 合并后新登记的遗留。
 
@@ -57,4 +57,23 @@
 - source_spec: `decision-log.md` D-027 / `_bmad-output/implementation-artifacts/epic-1-context.md`
   status: open（实验结束后的重构，技术债）
   summary: 「释放一把锁」现在有两份各自独立的实现：`cancelLock`（`src/seat/lock.service.ts`）与 `releaseExpiredLock`（`src/seat/lock-sweeper.ts`）。
-  evidence: 两者都是「账本条件更新置 `released_at` → `transitionSeat(locked → available)` → 同一事务」，但 WHERE 条件、成功判据（取消用 `>= 1`，扫描用 `== 1`）、失败后的处理都各写一份。这是 D-027 刻意留下的：实验期间两边必须独立编码、互不引用，所以直到合并提交 `3be13ea` 才第一次出现在同一个代码库里。合并时没有顺手重构，为的是让「实验 A 的原始实现」保持可对照。做 Epic 2（支付失败释放、订单超时关单，还会再写两处释放）之前应先抽出共用的释放函数，并用现有的 27 + 26 例用例守住行为不变。
+  evidence: 两者都是「账本条件更新置 `released_at` → `transitionSeat(locked → available)` → 同一事务」，但 WHERE 条件、成功判据（取消用 `>= 1`，扫描用 `== 1`）、失败后的处理都各写一份。这是 D-027 刻意留下的：实验期间两边必须独立编码、互不引用，所以直到合并提交 `3be13ea` 才第一次出现在同一个代码库里。合并时没有顺手重构，为的是让「实验 A 的原始实现」保持可对照。做 Epic 2（支付失败释放、订单超时关单，还会再写两处释放）之前应先抽出共用的释放函数，并用现有的 27 + 31 例用例守住行为不变。
+
+## Deferred from: code review of spec-1-3-lock-timeout-release (2026-12-11)
+
+> 来源：Story 1.3 第 4 轮评审（合并 1.4 后的复核），`spec-1-3-lock-timeout-release.md` 的 `### Review Findings`。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-3-lock-timeout-release.md`（第 4 轮，边界用例）
+  status: open
+  summary: 请求路径上被行锁阻塞的语句同样不受 Prisma 事务 `timeout` 中断，`lockSeat` 注释里的「最坏 8s」在语句被阻塞时不成立。
+  evidence: 实测同一机制：事务 `timeout: 500` 时，被行锁阻塞的语句在 2527ms 才返回，P2028 到下一条语句才抛出。`lockSeat` / `cancelLock` 的 `maxWait 3s + timeout 5s` 因此不是请求耗时的上界，前端 10s 超时先到时会出现「页面报超时、事务随后仍提交」。触发条件是有人持住座位行或锁行超过 8s，评审没有给出应用内的可达路径，故记为未证实（若成立为 medium）。验证方法：用一个持行锁超过 8s 的事务挡住 `lockSeat` 或 `cancelLock`，观察请求耗时。扫描器同一问题的处置见 `spec-1-3` 的 Review Findings 第 2 条：人方选择给**回收事务**加语句级超时，该改动没有覆盖请求路径（`lockSeat` / `cancelLock` 的代码与注释未改），本条继续 open。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-3-lock-timeout-release.md`（第 4 轮，验收审计）
+  status: open
+  summary: `shutdown` 等待扫描器 3s 后放弃，仍然继续 `$disconnect()`。
+  evidence: 与本文件上方「关停时若在途轮正卡在被长事务占住的行上」是同一件事，不重复处置；第 4 轮评审再次确认了它，没有新的处置结论。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-3-lock-timeout-release.md`（第 1 轮评审 #14，补登）
+  status: open
+  summary: 扫描器的两处批量查询（取到期锁、取座位状态）没有语句级超时。
+  evidence: 第 1 轮评审 #14 的处置记为「延」，但当时没有写进本文件，现补登。这两条查询直接走连接池，不在回收事务的预算之内；连接池被占满时，它们要等到连接池超时才会失败，这一段时间计入整轮耗时。第 4 轮给**回收事务**加了语句级超时（提交 `e526b69`），它只管事务内的语句，这两条批量查询不在覆盖范围内，本条仍然 open。
