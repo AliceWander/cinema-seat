@@ -187,7 +187,7 @@ context:
 - **AC5** Given 三种失效任一（`running=false` ／ `lastRunAt` 距今超过 `4 × lockSweepIntervalMs` ／ 存在过期超过 `2 × lockSweepIntervalMs` 仍未回收的锁），When 请求 `/health`，Then 503 `status=degraded`，body 仍带全部统计且能分辨哪一个 sweeper 坏了；一好一坏时不聚合掩盖；另有一条「锁刚到期、未超过 2 个周期」判 **ok** 的反向用例（证明容差生效）。
 - **AC6** Given `resolveOperatorToken` 收到 `undefined` 或空串，When 调用，Then 抛错且文案含 `OPERATOR_TOKEN` 与可执行的配置指引；并以 `vi.stubEnv` + `vi.resetModules` 复核「导入 `config` 即抛」（不会退化成静默全 403）。
 - **AC7** Given 实现落地，When 跑 `tests/module-boundary.test.ts`，Then 三条新契约生效：`src/seat/` 与 `src/order/` 不 import `src/ops/`（`from` 与 `import(` 两条正则都写）；`src/ops/` 不 import `src/shared/db`（不得直接碰表）；`src/ops/` 不 import seat / order 的实现模块（只允许 `import type`）。
-- **AC8** Given 全量套件，When `npm test` 与 `npm run typecheck`，Then 双双干净，且 `/health` 的判据用例不依赖真定时器（不启停 sweeper）。
+- **AC8** Given 全量套件，When `npm test` 与 `npm run typecheck`，Then 双双干净，且 `/health` 的判据用例不依赖真定时器（不启停 sweeper）。**环境硬约束**：本机跑全量必须经 PowerShell 工具执行 `& "C:\Users\86188\.workbuddy\binaries\node\versions\22.23.4-6\npm.cmd" test`（npm 用 `npm.cmd`，`npm.ps1` 被执行策略挡）；bash 沙箱里 vitest 的 forks/threads 池 worker 初始化会断（`__vitest_worker__` 丢失，整文件 0 test 报红），那是环境问题不是代码问题——bash 里只允许用 `--pool=vmThreads` 做快速迭代。
 
 ## Spec Change Log
 
