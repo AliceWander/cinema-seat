@@ -38,7 +38,7 @@
 - 模型：DeepSeek-V4.1-Flash（全部会话与子代理同模型，未切换）
 
 **使用范围**
-- 全部规划产物（brief、PRD、架构脊柱、epics、`AGENTS.md`、`sprint-status.yaml`）由工作流生成、人方逐条审阅与改写；否决与实质修改记在 `decision-log.md`（55 条中 23 条属否决/实质修改）。
+- 全部规划产物（brief、PRD、架构脊柱、epics、`AGENTS.md`、`sprint-status.yaml`）由工作流生成、人方逐条审阅与改写；否决与实质修改记在 `decision-log.md`（56 条中 24 条属否决/实质修改）。
 - 实现：Story 1.1–1.3 的代码与测试由实现子代理写出，人方逐条裁定评审发现（每故事三轮、每轮 3–4 路并行评审）。
 - 实验 A 的对照组（Story 1.4）由**仅收到一段口述需求**的独立子代理在 `experiment/baseline-Y` 分支实现并封存，条件与结论见 `_bmad-output/experiments/experiment-A/record.md`（含混杂因素登记）。实验结束后该实现**原样合并**进 main（`3be13ea`），合并时只补文档、不改封存分支上的代码。
 - 未由 AI 代做的部分：选题、范围取舍、四条 ADR 的最终选择、全部否决判定、实验设计。
@@ -305,7 +305,7 @@ cinema-seat/
 │   ├── app-lock.dom.test.tsx ✅ 轮询可见性、锁座/取消反馈、写操作在途闸、后台失败不弹错误条（jsdom）
 │   ├── client-id.test.ts    ✅ 前端 clientId 与后端校验形状同源 + 跨标签页 `storage` 收敛
 │   └── seat-contract.test.ts ✅ 座位状态枚举契约（后端 enum ↔ web 类型 ↔ CSS）
-├── decision-log.md          ✅ 人机决策日志（55 条，其中 23 条否决/实质修改）
+├── decision-log.md          ✅ 人机决策日志（56 条，其中 24 条否决/实质修改）
 ├── retrospective.md         ✅ 复盘报告（度量表 + 实验 A 结论）
 └── docs/                    ⬜ 待建：ai-sessions/ 存放各工作流会话记录
 ```
