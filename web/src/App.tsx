@@ -442,7 +442,15 @@ export default function App() {
     setOrderSeat(null);
     setPaying(null);
     setNow(Date.now());
-    setPayState({ order: item, phase: item.status, ticketId: null, closedReason: null });
+    setPayState({
+      order: item,
+      phase: item.status,
+      ticketId: null,
+      // closed 订单也可能被打开（409 摘要找回 / NOT_PAYABLE 恢复重读）：成因在打开时就按
+      // 后端时间戳算好。轮询只在 phase=pending 时跑，救不了这条路；留 null 会被面板兜底成
+      // 「支付失败」——扫描关单（真超时）的订单就被说错了，与 round 1 修的轮询路径同一类病。
+      closedReason: item.status === 'closed' ? closedReasonOf(item) : null,
+    });
     // 刷新恢复后面板与座位图必须指同一场；用户亲手切过场次时不抢。
     setSelectedShowId((current) => (userPickedShow.current ? current : item.showId));
   }, []);

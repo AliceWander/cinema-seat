@@ -49,6 +49,9 @@ const ORDER_TABLES_VIA_ORM = /(?:prisma|tx|client)\.(?:order|ticket)\.[a-zA-Z]/;
 const SEAT_VIA_RAW_SQL = /(?:FROM|JOIN|UPDATE|INTO)\s+"seat"/i;
 // 跨域 import：只看模块说明符，注释里提到路径不算。座位域 → 订单域一律不许（逆向允许）。
 const IMPORTS_ORDER_DOMAIN = /from\s+['"][^'"]*\/order\//;
+// 动态 import() 是另一路语法：`await import('../order/query.service')` 没有 `from`，
+// 上面那条完全看不见。既然后果一样（依赖方向反了），就一样要拦。
+const IMPORTS_ORDER_DOMAIN_DYNAMIC = /import\s*\(\s*['"][^'"]*\/order\//;
 const SHOW_VIA_RAW_SQL = /(?:FROM|JOIN|UPDATE|INTO)\s+"show"/i;
 
 describe('表所有权（AGENTS.md：禁止跨模块直接读写对方的表）', () => {
@@ -67,7 +70,10 @@ describe('表所有权（AGENTS.md：禁止跨模块直接读写对方的表）'
     // `import { findPendingSeatIds } from '../order/query.service'` —— 一行表访问都没有，
     // 行为测试也全绿，但依赖方向已经反了（`epic-2-context.md`：订单域可依赖座位域，反之不许）。
     // 所以这条读 import 说明符；实现由 `src/app.ts` 注入，见 `seat-map.routes.ts` 的端口声明。
-    const found = hits(readModule('seat'), IMPORTS_ORDER_DOMAIN);
+    // round 2 补第二路：动态 import() 没有关键字 `from`，静态 `from` 那条拦不住它。
+    const found = hits(readModule('seat'), IMPORTS_ORDER_DOMAIN).concat(
+      hits(readModule('seat'), IMPORTS_ORDER_DOMAIN_DYNAMIC),
+    );
     expect(found, `座位域 import 了订单域：\n${found.join('\n')}`).toEqual([]);
   });
 

@@ -154,8 +154,9 @@ const fetchMock = vi.fn(async (input: string, init?: RequestInit): Promise<Respo
       return json({ error: { code: 'ORDER_ALREADY_EXISTS', message: '你已为该座位下过单' } }, 409);
     }
     if (createResult === 'already') {
-      const existing = makeOrder(SEAT_A3);
-      orders.push(existing);
+      // 预置过同座位的订单就复用它（round 2：找回的订单可能已是终态），否则现场造一笔 pending。
+      const existing = orders.find((row) => row.seatId === SEAT_A3.id) ?? makeOrder(SEAT_A3);
+      if (!orders.includes(existing)) orders.push(existing);
       seatPending[SEAT_A3.id] = true;
       return json(
         {
@@ -309,6 +310,54 @@ describe('支付页：下单与三态回显', () => {
 
     expect(screen.getByRole('heading', { name: '待支付' })).toBeTruthy();
     expect(container.querySelector('.page__error')).toBeNull();
+  });
+
+  it('409 摘要找回的是一笔已被扫描关单的订单：成因按后端时间戳说「超时」，不按兜底说「失败」', async () => {
+    // 另一个标签页下了单、谁也没付，窗口到期被 2.5 扫描关单：closed_at 晚于 expires_at。
+    orders.push(
+      makeOrder(SEAT_A3, {
+        status: 'closed',
+        closedAt: new Date(Date.now() + WINDOW_MS + 500).toISOString(),
+      }),
+    );
+    seatStatuses[SEAT_A3.id] = 'available';
+    createResult = 'already';
+
+    const { container } = render(<App />);
+    await flush();
+
+    fireEvent.click(seatButton(container, 'A3'));
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: '去支付' }));
+    await flush();
+
+    expect(screen.getByRole('heading', { name: '订单已关闭' })).toBeTruthy();
+    expect(screen.getByText('支付超时，系统已关闭订单并释放座位。')).toBeTruthy();
+    expect(screen.queryByText(/支付失败/)).toBeNull();
+  });
+
+  it('409 摘要找回的是一笔被网关失败关掉的订单：文案仍是「支付失败」', async () => {
+    // closed_at 早于 expires_at：网关回 fail 当场关单（closed_at 早于窗口到期）。
+    orders.push(
+      makeOrder(SEAT_A3, {
+        status: 'closed',
+        closedAt: new Date(Date.now() + 1000).toISOString(),
+      }),
+    );
+    seatStatuses[SEAT_A3.id] = 'available';
+    createResult = 'already';
+
+    const { container } = render(<App />);
+    await flush();
+
+    fireEvent.click(seatButton(container, 'A3'));
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: '去支付' }));
+    await flush();
+
+    expect(screen.getByRole('heading', { name: '订单已关闭' })).toBeTruthy();
+    expect(screen.getByText('支付失败，座位已释放。')).toBeTruthy();
+    expect(screen.queryByText(/支付超时/)).toBeNull();
   });
 
   it('重复下单但错误体没有摘要（P2002 兜底）：提示刷新，不硬开一个没有事实依据的面板', async () => {
