@@ -12,11 +12,33 @@ const server = app.listen(config.port, () => {
 // 到期锁回收（1.3）：进程内 1s 周期扫描，单实例（ADR-2）。
 startLockSweeper();
 
+/**
+ * 停扫描器的上限。`stopLockSweeper()` 会等它在途那一轮收尾，而一条已经在跑的事务收不了手 ——
+ * 无限等会让「关进程」变成一个可能永不返回的操作。超时就放弃等待，继续关连接。
+ */
+const STOP_SWEEPER_TIMEOUT_MS = 3_000;
+
+async function stopSweeperWithTimeout(): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, STOP_SWEEPER_TIMEOUT_MS);
+  });
+
+  try {
+    const stopped = await Promise.race([stopLockSweeper().then(() => true), timeout.then(() => false)]);
+    if (!stopped) {
+      console.warn(`[api] 扫描器 ${STOP_SWEEPER_TIMEOUT_MS}ms 内未收尾，放弃等待，继续关闭`);
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function shutdown(signal: string): Promise<void> {
   console.log(`[api] 收到 ${signal}，正在关闭…`);
   // 先停扫描器并等它在途那一轮收尾，再关连接：否则扫描器可能在 $disconnect 之后
   // 才发起查询，把一个正常的退出变成一堆「连接已关闭」的 warn。
-  await stopLockSweeper();
+  await stopSweeperWithTimeout();
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await prisma.$disconnect();
   process.exit(0);
