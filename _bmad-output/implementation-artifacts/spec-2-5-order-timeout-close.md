@@ -151,7 +151,7 @@ context:
 
 第 1 轮已裁决、本轮复现但**未提新证据**：#1–#7（README 系列）、#12（精确断言）、#13（硬时序守卫）、#14（`start` 幂等等缺口）、#16 / #17 / #18（座位归属相关）、#19（与 1.3 抢行）。
 
-**本轮已处置（2026-12-11，patch 优先项）**：`#1` 已补两条退避用例（窗口内不重取 / 窗口到期后重试并关单；`limit: 1` 下 `notIn` 去重让同轮下一批轮得到健康单），并做过反向验证 —— 去掉 `notIn` 时以 `expected 'pending' to be 'closed'` 变红，去掉退避记账时以 `expected 'closed' to be 'pending'` 变红。余 `#2` / `#3` / `#4` / `#5` / `#6` 待处置。
+**本轮已处置（2026-12-11，patch 优先项）**：`#1` 已补两条退避用例（窗口内不重取 / 窗口到期后重试并关单；`limit: 1` 下 `notIn` 去重让同轮下一批轮得到健康单），并做过反向验证 —— 去掉 `notIn` 时以 `expected 'pending' to be 'closed'` 变红，去掉退避记账时以 `expected 'closed' to be 'pending'` 变红。`#2` 已把座位状态读收口到座位域：新增 `src/seat/seat-status.ts` 的 `readSeatStatuses`（快照读，不开事务、不收 `tx`），`order-sweeper` 与 1.3 的 `lock-sweeper` 共用同一份定义 —— 原先两个文件各有一份逐字相同的 `prisma.seat.findMany`。同时新增 `tests/module-boundary.test.ts` 守这条边界（静态扫描，违反即红；反向验证：把 `prisma.seat.findMany` 放回 `order-sweeper` 立刻变红）。**与原处置的偏差须记明**：原计划「2.1 的同类读点一并收口」**未做** —— 2.1 那处是下单事务里的 `SELECT ... FOR UPDATE` 行锁读，行锁的持有范围由调用方事务决定，搬进座位域只会把「锁到什么时候」藏进调用顺序；改为在契约测试里把它钉成**唯一例外**（订单域裸 SQL 命中数恒为 1 且必须在 `order.service.ts`），多出第二处即红。余 `#3` / `#4` / `#5` / `#6` 待处置。
 
 **待人类裁定（不属 CR 处置面）**：I/O 矩阵「超批」行与实现相反。若认实现（预算内批循环，与 1.3 同构）为准，矩阵该行需在下次改 spec 时改述为「预算到点收手，剩余留给下一拍（`hasMore`）」。
 
