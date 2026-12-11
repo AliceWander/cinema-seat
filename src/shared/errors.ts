@@ -7,6 +7,7 @@ export const ErrorCodes = {
   SHOW_NOT_FOUND: 'SHOW_NOT_FOUND',
   SEAT_NOT_FOUND: 'SEAT_NOT_FOUND',
   SEAT_NOT_AVAILABLE: 'SEAT_NOT_AVAILABLE',
+  LOCK_LIMIT_EXCEEDED: 'LOCK_LIMIT_EXCEEDED',
   NOT_LOCK_HOLDER: 'NOT_LOCK_HOLDER',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
@@ -60,6 +61,21 @@ export function seatNotAvailable(failedStatus: 'available' | 'locked' | 'sold'):
   const reason =
     failedStatus === 'sold' ? '该座位已售出，请选择其他座位' : '该座位已被他人锁定，请选择其他座位';
   return new AppError(ErrorCodes.SEAT_NOT_AVAILABLE, 409, reason);
+}
+
+/**
+ * 锁座：同一 holder 的有效锁已达上限（409，FR-5）。
+ * 与 `seatNotAvailable` 同为 409、但原因不同：座位是可选的一条，稳住的是「一个人能囤几把」，
+ * 前端据此可以让观众先取消或等一把到期，而不是去点别的座位。
+ * 上限数字随文案一起给出（`最多同时锁定 N 个`），界面直接展示 message 即可，不必自己拼。
+ * 出路只能是「等」：取消界面尚未接入（1.4 只做了后端），让观众「先取消一把」是没有可执行动作的空话。
+ */
+export function lockLimitExceeded(max: number): AppError {
+  return new AppError(
+    ErrorCodes.LOCK_LIMIT_EXCEEDED,
+    409,
+    `最多同时锁定 ${max} 个座位，请等待已锁定座位到期后再选`,
+  );
 }
 
 /**

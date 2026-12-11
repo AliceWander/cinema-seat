@@ -27,6 +27,12 @@ const clockFormatter = new Intl.DateTimeFormat('zh-CN', {
  */
 const POLL_INTERVAL_MS = 1000;
 
+/**
+ * 同一 clientId 的有效锁上限，与后端 `config.maxLocksPerHolder` 对齐（FR-5）。
+ * web 不 import src/，这里只用于文案里的数字；换成别的值不会改变后端的判定。
+ */
+const MAX_LOCKS_PER_HOLDER = 4;
+
 function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return `${error.message}（${error.code}）`;
   return error instanceof Error ? error.message : '未知错误';
@@ -244,6 +250,9 @@ export default function App() {
         if (error instanceof ApiError && error.code === API_ERROR_CODES.SEAT_NOT_AVAILABLE) {
           // 409：座位已被别人先锁，或已售 —— 必须说清是「已被选择」，不能静默。
           setLockError(`${label} 已被选择，请换一个座位`);
+        } else if (error instanceof ApiError && error.code === API_ERROR_CODES.LOCK_LIMIT_EXCEEDED) {
+          // 409 但原因不是座位：本人名额已满。文案不点名座位（换哪个都锁不上），只给出唯一的出路。
+          setLockError(`你已锁定 ${MAX_LOCKS_PER_HOLDER} 个座位，请等待到期后再选`);
         } else {
           setLockError(`${label} 锁座失败：${errorMessage(error)}`);
         }

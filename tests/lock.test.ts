@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { Prisma } from '../src/generated/prisma/client';
 import { transitionSeat, type SeatTransition } from '../src/seat/seat-state';
@@ -12,8 +12,24 @@ import { prisma } from '../src/shared/db';
  */
 const app = createApp();
 
-const CLIENT_A = 'test-client-0001';
-const CLIENT_B = 'test-client-0002';
+/**
+ * 每个用例换一对全新的 holder（1.5 起「同一 holder 最多 4 把有效锁」是全局口径，FR-5）。
+ *
+ * 本文件大量用例都会把锁留着不取消（锁座矩阵里成功的那些、P95 预热等）。既然名额是**跨用例累积**的，
+ * 复用同一对常量会让前面的用例先把名额占满，后面任何新增的锁座用例都会莫名 409
+ * `LOCK_LIMIT_EXCEEDED`（那是限购在生效，不是锁座逻辑回归）。
+ * 同一用例内多次调用仍共用同一个 holder —— 「同一 holder 重复锁同座」那条正依赖这点。
+ */
+let CLIENT_A = 'lock-test-a01';
+let CLIENT_B = 'lock-test-b01';
+let holderSeq = 1;
+
+beforeEach(() => {
+  holderSeq += 1;
+  const suffix = String(holderSeq).padStart(2, '0');
+  CLIENT_A = `lock-test-a${suffix}`;
+  CLIENT_B = `lock-test-b${suffix}`;
+});
 
 let showId: number | null = null;
 let otherShowId: number | null = null;

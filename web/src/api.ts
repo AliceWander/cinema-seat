@@ -9,6 +9,9 @@ export const API_ERROR_CODES = {
   SHOW_NOT_FOUND: 'SHOW_NOT_FOUND',
   SEAT_NOT_FOUND: 'SEAT_NOT_FOUND',
   SEAT_NOT_AVAILABLE: 'SEAT_NOT_AVAILABLE',
+  // 锁座被拒（409）：该 holder 的有效锁已达上限 4（FR-5）。与座位冲突同为 409，但原因不同 ——
+  // 后端的 message 已含「最多同时锁定 4 个」的完整文案，界面直接展示即可，暂不需要按码分支。
+  LOCK_LIMIT_EXCEEDED: 'LOCK_LIMIT_EXCEEDED',
   // 取消锁被拒（403）：该座位不是当前 clientId 锁的。本次只加后端接口，界面尚未使用该码。
   NOT_LOCK_HOLDER: 'NOT_LOCK_HOLDER',
   NOT_FOUND: 'NOT_FOUND',

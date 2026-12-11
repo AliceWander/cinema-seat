@@ -35,6 +35,8 @@ const POLL_MS = 1000;
 let statuses: Record<number, SeatStatus> = {};
 let pollFails = false;
 let lockResult: 201 | 409 = 201;
+/** 409 的原因：座位已被抢（默认）/ 本人持锁名额已满（LOCK_LIMIT_EXCEEDED）。 */
+let lockConflict: 'seat' | 'limit' = 'seat';
 /** 锁座请求的异常出口：网络层抛错 / 服务端 500。null 表示按 lockResult 正常回包。 */
 let lockFailure: 'network' | 'server' | null = null;
 /** 把读 / 写的响应挂住，模拟「服务端迟迟不回」。 */
@@ -107,10 +109,21 @@ const fetchMock = vi.fn(async (input: string, init?: RequestInit): Promise<Respo
     const seatId = Number(url.split('/')[5]);
     let response: Response;
     if (lockResult === 409) {
-      response = json(
-        { error: { code: 'SEAT_NOT_AVAILABLE', message: '该座位已被他人锁定，请选择其他座位' } },
-        409,
-      );
+      response =
+        lockConflict === 'limit'
+          ? json(
+              {
+                error: {
+                  code: 'LOCK_LIMIT_EXCEEDED',
+                  message: '最多同时锁定 4 个座位，请等待已锁定座位到期后再选',
+                },
+              },
+              409,
+            )
+          : json(
+              { error: { code: 'SEAT_NOT_AVAILABLE', message: '该座位已被他人锁定，请选择其他座位' } },
+              409,
+            );
     } else {
       statuses[seatId] = 'locked';
       response = json(
@@ -168,6 +181,7 @@ describe('App 锁座与轮询', () => {
     statuses = { 33: 'available', 34: 'available', 41: 'available' };
     pollFails = false;
     lockResult = 201;
+    lockConflict = 'seat';
     lockFailure = null;
     holdRead = false;
     holdLock = false;
@@ -251,6 +265,27 @@ describe('App 锁座与轮询', () => {
     expect(container.textContent).toContain('已被选择');
     // 失败不改乐观状态：座位仍按库里的 available 显示，等下一次轮询纠正。
     expect(seatElement(container).dataset.seatStatus).toBe('available');
+  });
+
+  it('服务端返回 409 LOCK_LIMIT_EXCEEDED 时显示限购提示，且不把座位标成已锁', async () => {
+    const { container } = render(<App />);
+    await flush();
+
+    lockResult = 409;
+    lockConflict = 'limit';
+    await act(async () => {
+      seatElement(container).click();
+    });
+    await flush();
+
+    // 限购与「座位被抢」同为 409，但文案必须点破原因：换座位没用，只能等。
+    expect(alerts(container)).toHaveLength(1);
+    expect(container.textContent).toContain('你已锁定 4 个座位，请等待到期后再选');
+    expect(container.textContent).not.toContain('已被选择');
+    // 限购失败不是「这把锁成功了」：座位不能被乐观置灰。
+    expect(seatElement(container).dataset.seatStatus).toBe('available');
+    // 失败后仍会拉一拍座位图，让显示回到库里的状态。
+    expect(postCalls()).toHaveLength(1);
   });
 
   it('锁座请求网络出错时出现「锁座失败」提示，不静默', async () => {

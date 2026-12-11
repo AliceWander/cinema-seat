@@ -21,7 +21,7 @@
 | 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
 | 方案 · 项目上下文 | ✅ 完成 | `AGENTS.md`：12 条实现规则（交付前改名为 `project-context.md`） |
 | 方案 · 冲刺规划 | ✅ 完成 | `sprint-status.yaml`：14 条故事全部 `backlog`（过程证据起点） |
-| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收、1.4 主动取消（11 文件 / 123 项测试全绿，含 N=100 并发、P95、1s 回收周期与进程关停顺序） |
+| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收、1.4 主动取消、1.5 持锁上限（12 文件 / 138 项测试全绿，含 N=100 并发、8 并发限购、P95、1s 回收周期与进程关停顺序） |
 | 实验 A · 规划深度对照 | ✅ 完成 | X = Story 1.3（完整规划），Y = Story 1.4（仅口述需求，封存于 `experiment/baseline-Y`）；记录见 `_bmad-output/experiments/experiment-A/`。实验结束后 Y 的实现原样合入 main（`3be13ea`） |
 | 复盘与交付 | 🟡 进行中 | `retrospective.md`：度量表 + 实验 A 结论（难度相当性实测不成立） |
 
@@ -73,8 +73,10 @@ npm run dev
 - 健康检查：`curl -s -o /dev/null -w "%{http_code}" localhost:3000/health` → `200`
 - 选座页：<http://localhost:5173>（`/api` 由 Vite 代理到 Express）
 - 只读接口：`GET /api/shows`、`GET /api/shows/:showId/seats`
-- 锁座接口：`POST /api/shows/:showId/seats/:seatId/lock`，需带头 `X-Client-Id`（8–64 位 `[A-Za-z0-9_-]`）；成功 201，座位非可选 409（`SEAT_NOT_AVAILABLE`），座位不在该场次 404（`SEAT_NOT_FOUND`）
+- 锁座接口：`POST /api/shows/:showId/seats/:seatId/lock`，需带头 `X-Client-Id`（8–64 位 `[A-Za-z0-9_-]`）
+  - 成功 201；座位非可选 409（`SEAT_NOT_AVAILABLE`）；座位不在该场次 404（`SEAT_NOT_FOUND`）
   - 400（`INVALID_ARGUMENT`）：缺 `X-Client-Id`、头形状非法（长度不在 8–64 或含其它字符）、`showId`/`seatId` 不是正整数 —— 这些请求都不触达数据库
+  - 持锁上限（Story 1.5，FR-5）：同一 `X-Client-Id` 同时最多 **4** 把有效锁（未取消 **且** 未到期），第 5 个返回 409 `LOCK_LIMIT_EXCEEDED`（文案「最多同时锁定 4 个座位…」）。已取消、已到期但尚未被扫描器回收的锁都不占名额；上限按 holder 隔离，与他人无关；并发 8 个座位抢同一 holder 也恰 4 个 201、4 个 409
 - 取消锁接口（Story 1.4）：`DELETE /api/shows/:showId/seats/:seatId/lock`，与锁座同一个头 `X-Client-Id`，400 的三种情况与锁座同序同口径
   - 成功 200，座位立即回到 `available`，他人可以马上再锁；已到期但尚未被扫描器回收的本人锁同样可以取消
   - 解他人的锁 403（`NOT_LOCK_HOLDER`）；没有本人有效锁可取消 409（`SEAT_NOT_AVAILABLE`，重复取消也是 409，不做幂等）；并发冲突（死锁 / 事务超时）409，可重试
@@ -83,7 +85,7 @@ npm run dev
 
 `DATABASE_URL` 没有默认值：缺失或空白时，服务与测试都在导入阶段直接失败，并提示执行 `cp .env.example .env`（`.env` 不入库）。唯一宽容的点是 `prisma generate` —— `postinstall` 早于 `cp .env`，而生成不需要真库；`migrate` / `db seed` 仍会自己要求真实连接串（这条不对称是有意的，见 `prisma.config.ts`）。数据库不可达时接口直接失败，不使用 mock/SQLite 顶替。
 
-当前故事（1.2 + 1.3）已能点选可选座位锁座：成功后座位乐观置灰、409 显示「已被选择」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。锁 TTL=120s，到期后由进程内 1s 周期扫描器自动回收（`src/seat/lock-sweeper.ts`，ADR-2）：座位回到 `available`、账本置 `released_at`；座位已售或本就空闲时只清账本、不改座位状态。身份是前端 `localStorage` 的 `clientId`，不防伪造，1.5 的限购口径为「同一浏览器」。主动取消（1.4）目前只有后端接口，界面尚未接入。
+当前故事（1.1–1.5）已能点选可选座位锁座：成功后座位乐观置灰、409 `SEAT_NOT_AVAILABLE` 显示「已被选择」、409 `LOCK_LIMIT_EXCEEDED` 显示「你已锁定 4 个座位，请等待到期后再选」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。同一 `clientId` 同时最多 4 把有效锁（FR-5，`config.maxLocksPerHolder`）；名额只按「未取消且未到期」计数，且由事务级 advisory 锁按 holder 串行化，并发下不会超发。锁 TTL=120s，到期后由进程内 1s 周期扫描器自动回收（`src/seat/lock-sweeper.ts`，ADR-2）：座位回到 `available`、账本置 `released_at`；座位已售或本就空闲时只清账本、不改座位状态。身份是前端 `localStorage` 的 `clientId`，不防伪造，1.5 的限购口径为「同一浏览器」。主动取消（1.4）只有后端接口，界面尚未接入 —— 也就是说，达到 4 把上限时观众唯一可执行的动作是等待到期。
 
 **手工释放被锁的座位**（演示自救；正常情况下 1.3 的扫描器已自动处理）：锁表只是账本、座位状态才是真相，两步都要写。先查要放的锁：
 
@@ -100,6 +102,8 @@ UPDATE "lock" SET released_at = now() AT TIME ZONE 'UTC' WHERE seat_id = <SEAT_I
 UPDATE "seat" SET status = 'available' WHERE id = <SEAT_ID> AND status = 'locked';
 COMMIT;
 ```
+
+置 `released_at` 同时会腾出一个限购名额（1.5 的计数只看 `released_at IS NULL` 且未到期的行），所以演示时「放掉一把再锁一把」是有效的自救手段。
 
 `AT TIME ZONE 'UTC'` 不能省：`released_at` 是 `TIMESTAMP(3)`（无时区），Prisma 写入的是 UTC 值，而裸 `now()` 会按 psql 会话时区换算，在东八区会差 8 小时。
 
@@ -143,12 +147,13 @@ cinema-seat/
 │   │   ├── spec-1-1-seat-map-display.md ✅ Story 1.1 规格
 │   │   ├── spec-1-2-seat-lock-mutex.md  ✅ Story 1.2 规格（含评审三轮发现与决策）
 │   │   ├── spec-1-3-lock-timeout-release.md ✅ Story 1.3 规格（到期回收，实验 A · X 组）
-│   │   └── deferred-work.md         ✅ 已确认但不在当前故事范围内的事项（含 1.3 消除的三条）
+│   │   ├── spec-1-5-lock-limit.md   ✅ Story 1.5 规格（持锁上限，单轮评审）
+│   │   └── deferred-work.md         ✅ 已确认但不在当前故事范围内的事项
 │   └── experiments/experiment-A/    ✅ 实验 A：protocol.md（实验前写定）+ record.md（实测与结论）+ claims-Y.md
 ├── prisma/
 │   ├── schema.prisma        ✅ Show / Seat / Lock + SeatStatus 枚举、索引（偏唯一索引在迁移 SQL）
 │   ├── seed.ts              ✅ 确定性种子：1 场次 · 8×12=96 座（80/10/6）
-│   └── migrations/          ✅ 迁移 SQL（偏唯一索引 `UNIQUE (seat_id, show_id) WHERE released_at IS NULL` + 到期扫描偏索引 `(expires_at) WHERE released_at IS NULL`）
+│   └── migrations/          ✅ 迁移 SQL（偏唯一索引 `UNIQUE (seat_id, show_id) WHERE released_at IS NULL` + 到期扫描偏索引 `(expires_at) WHERE released_at IS NULL` + 按人计数偏索引 `(holder_id) WHERE released_at IS NULL`）
 ├── src/                     ✅ 应用源码（模块化单体）
 │   ├── app.ts               # Express 装配：/health、座位域路由、404 与错误中间件
 │   ├── server.ts            # 启动与优雅关闭（先停回收扫描器，再关连接）
@@ -163,11 +168,12 @@ cinema-seat/
 │   └── src/                 # main.tsx、App.tsx（1s 轮询）、SeatMap.tsx、api.ts、client-id.ts、types.ts、seat-map.css
 ├── tests/
 │   ├── global-setup.ts      ✅ 真实库探测 + 缺失表（seat/show/lock）时补迁移（禁止 mock/SQLite 顶替）
-│   ├── config.test.ts       ✅ DATABASE_URL 运行时严格 + TTL=120 / 扫描周期=1s 钉值（ADR-2）
+│   ├── config.test.ts       ✅ DATABASE_URL 运行时严格 + TTL=120 / 扫描周期=1s / 每人限购=4 钉值（ADR-2）
 │   ├── error-code-contract.test.ts ✅ web 与后端错误码键集双向相等（禁止手抄漂移）
 │   ├── seat-map.test.ts     ✅ 座位图接口与边界（supertest + Vitest）
 │   ├── lock.test.ts         ✅ 锁座 I/O 矩阵 + 非法跃迁 + 偏索引兜底 + P95
 │   ├── cancel-lock.test.ts  ✅ 取消锁 I/O 矩阵 + 归属 403/409 判定顺序 + 取消与锁座并发交错（Story 1.4）
+│   ├── lock-limit.test.ts   ✅ 持锁上限 I/O 矩阵（4 把成功 / 第 5 个 409 / 8 并发恰 4 成功）+ 按人计数偏索引形状（Story 1.5）
 │   ├── concurrency/lock-mutex.test.ts ✅ N=100 并发抢同座（NFR-1）
 │   ├── concurrency/lock-timeout.test.ts ✅ 到期回收 I/O 矩阵 + 1s 周期时效 + 重入保护（NFR-2）
 │   ├── seat-map.dom.test.tsx ✅ 三态 class 互斥与 CSS 契约（jsdom）

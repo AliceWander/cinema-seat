@@ -3,6 +3,7 @@ import { config } from '../shared/config';
 import { prisma } from '../shared/db';
 import {
   concurrentConflict,
+  lockLimitExceeded,
   notLockHolder,
   seatNotAvailable,
   seatNotCancellable,
@@ -22,63 +23,124 @@ export interface LockView {
  * 锁座（FR-2 / FR-5 / ADR-1）。
  *
  * 互斥**只由数据库判定**，进程内没有任何 Map / mutex：
- * 1. 事务内先经状态机做条件更新 `available → locked`（`transitionSeat`），
- *    影响行数 == 1 作为唯一成功判据。并发第二个请求在该行锁上等待，前一个提交后
- *    READ COMMITTED 重新求值 WHERE → 0 行 → 409。
- * 2. 只有赢家才插锁记录；偏唯一索引 `(seat_id, show_id) WHERE released_at IS NULL` 撞车时
+ * 0. 事务一开头先取事务级 advisory 锁 `pg_advisory_xact_lock(hashtext(holderId))`，把**同一 holder**
+ *    的并发锁座串行化（FR-5 限购的前提，见下方「为什么需要它」）。
+ * 1. 先经状态机做条件更新 `available → locked`（`transitionSeat`），影响行数 == 1 作为唯一成功判据。
+ *    并发第二个请求在该行锁上等待，前一个提交后 READ COMMITTED 重新求值 WHERE → 0 行 → 409。
+ *    座位级的三种失败（不存在 / 不属于该场次 404、已被他人锁 / 已售 409、自己重复锁 409）都在这
+ *    一步由「0 行 + 补读」给出，**先于限购判定** —— 限购只在「座位确实可锁」时才有资格说话。
+ * 2. 跃迁赢下之后才数该 holder 的「有效锁」（`holder_id = ? AND released_at IS NULL AND
+ *    expires_at > 应用时钟`）；已达 `config.maxLocksPerHolder` 就抛 409 `LOCK_LIMIT_EXCEEDED`。
+ *    此时跃迁那一行已经写了，但抛错让整个事务回滚 —— 座位回到 available，不留「占了座却没锁」的半态。
+ * 3. 未超限才插锁记录；偏唯一索引 `(seat_id, show_id) WHERE released_at IS NULL` 撞车时
  *    整个事务回滚，不会留下「座位已锁、却没有锁记录」的半态。
- * 3. 0 行之后补读一次 seat 只用于拼 404/409 文案，不参与判定，因此不加 FOR UPDATE。
+ * 4. 0 行之后补读一次 seat 只用于拼 404/409 文案，不参与判定，因此不加 FOR UPDATE。
  *
- * 不做幂等返回：FR-5 明文「已有有效锁时再锁返回冲突」，同一 holder 重复锁同座同样 409。
+ * 为什么需要 advisory 锁（而不是「先 count 再 insert」）：它不是为了降低竞争，而是正确性的前提。
+ * READ COMMITTED 下并发事务互相读不到对方未提交的锁行，8 个并发各自 count 都只看到 3 把，
+ * 然后各自插入 —— 名额会被超过。advisory 锁不存任何状态，只把同一 holder 的事务排成队：
+ * 前一个提交后，后一个的 count 才在**已提交**的行上重新求值，于是「第 5 个」必然看到 4 把。
+ * 不同 holder 互不排队（键是 `hashtext(holder_id)`）；`hashtext` 是 32 位，不同 holder 有极小概率
+ * 撞同一个键，表现为偶发串行 —— 只损吞吐、不影响正确性（各自计数仍准确），故不引入 64 位拼接。
+ * `hashtext` 属于 `pg_catalog` 的内部函数（未在官方文档中列出，但自 8.x 起长期稳定）；spec 明确指定
+ * 用它，换来的是「不需要额外建表 / 不引入第二份计数状态」。
+ *
+ * 为什么要「计数表」之外的第二份状态不行：上限是「有效锁行数」这个**派生值**，有效期由 expires_at
+ * 与回收扫描器决定；再维护一份计数器就要跟着「创建 / 取消 / 到期回收 / 订单接管」四条路径同步，
+ * 漏改一条就长期偏移。advisory 锁只在事务期间排队，不落任何状态。
+ *
+ * 计数的三个条件缺一不可：`released_at IS NULL` 排除已取消 / 已被订单接管的锁；
+ * `expires_at > 应用时钟` 排除「已到期但 1.3 的扫描器还没回收」的锁 —— 否则观众会被自己的过期锁
+ * 白占名额 120s。时钟用应用进程时间，与写 `expiresAt`、与 1.3 的扫描器同一个源（ADR-2）。
+ *
+ * 顺序是 advisory → 跃迁 → count → 插锁，「先占后数」也不会超发：advisory 已经把同一 holder 的
+ * 锁座事务排成队，count 发生在**本事务插入之前**，数到的正是此前已提交的那批有效锁；同一 holder
+ * 不存在「另一个事务正在插入、却数不到」的窗口。排在跃迁之后是为了让座位级错误（404 / 座位冲突 /
+ * 自己重复锁）由状态机先说话 —— 若先计数，「满 4 把时锁一个不存在的座位」会报限购而不是 404，
+ * 「满 4 把时重复锁自己已持有的座位」也会把 FR-5 的「已有有效锁 → 409 SEAT_NOT_AVAILABLE」盖成限购。
+ * 代价是超限时白占一次座位行锁（跃迁写入随后回滚），换来的是两条既有契约都不被限购改变。
+ *
+ * 不做幂等返回：FR-5 明文「已有有效锁时再锁返回冲突」，同一 holder 重复锁同座同样 409
+ * `SEAT_NOT_AVAILABLE`（限购只数名额，不改这条判定口径）。
  */
 export async function lockSeat(showId: number, seatId: number, holderId: string): Promise<LockView> {
-  return prisma.$transaction(
-    async (tx) => {
-      const won = await transitionSeat(tx, { seatId, showId, from: 'available', to: 'locked' });
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        // 同一 holder 的锁座串行化。刻意写在事务内：`_xact_` 版本在提交 / 回滚时自动释放，
+        // 不需要配对 unlock，也不会因为抛错而泄漏。
+        // 用 $executeRaw 而不是 $queryRaw：`pg_advisory_xact_lock` 返回 void，driver adapter 无法把
+        // void 列反序列化成结果行（P2010 UnsupportedNativeDataType），而 executeRaw 只取受影响行数。
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${holderId}))`;
 
-      if (!won) {
-        const seat = await tx.seat.findFirst({
-          where: { id: seatId },
-          select: { showId: true, status: true },
-        });
+        // 先跃迁：座位的三种失败（404 / 已被他人锁 / 自己重复锁）由这里先给出，限购不得盖掉它们。
+        const won = await transitionSeat(tx, { seatId, showId, from: 'available', to: 'locked' });
 
-        // 座位不存在，或存在却属于别的场次：对外一律 404，且本次事务未写入任何行。
-        if (seat === null || seat.showId !== showId) throw seatNotFound(seatId, showId);
+        if (!won) {
+          const seat = await tx.seat.findFirst({
+            where: { id: seatId },
+            select: { showId: true, status: true },
+          });
 
-        throw seatNotAvailable(seat.status);
-      }
+          // 座位不存在，或存在却属于别的场次：对外一律 404，且本次事务未写入任何行。
+          if (seat === null || seat.showId !== showId) throw seatNotFound(seatId, showId);
 
-      // TTL 在**赢下跃迁之后**才算：挂在事务外算会把排队等锁的时间算进这 120s，
-      // 赢家的实际窗口被侵蚀（并发越大越明显）。
-      // 仍用应用时钟（ADR-2：expires_at 是唯一真相源），1.3 的扫描器与 3.1 的剩余时长
-      // 以同一个时钟比较，不与库时钟各执一词。
-      const expiresAt = new Date(Date.now() + config.lockTtlSeconds * 1000);
-
-      try {
-        const lock = await tx.lock.create({
-          data: { seatId, showId, holderId, expiresAt },
-          select: { id: true, seatId: true, expiresAt: true },
-        });
-
-        return { id: lock.id, seatId: lock.seatId, expiresAt: lock.expiresAt.toISOString() };
-      } catch (error) {
-        // 物理兜底被触发：该座位已有未释放的锁记录（数据不一致，或并发下另一条路径已写入）。
-        // 抛错让 Prisma 回滚整个事务，座位状态随跃迁一并撤销。
-        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-          throw seatNotAvailable('locked');
+          throw seatNotAvailable(seat.status);
         }
-        throw error;
-      }
-    },
-    {
-      // 100 并发抢同一座位时，没抢到的请求会排在行锁后面。这里刻意压在 web 端 10s 请求超时之内
-      // （maxWait 3s + timeout 5s = 最坏 8s）：否则会出现「页面报超时，锁其实已提交」的假失败。
-      maxWait: 3_000,
-      timeout: 5_000,
-      // 显式声明：判定依赖「对方提交后重新求值 WHERE」，这正是 READ COMMITTED 的语义。
-      isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
-    },
-  );
+
+        // 座位已确实可锁，才轮到名额：计「有效锁」——未释放 **且** 未到期，与座位状态无关
+        // （账本与状态分叉时以账本为准，FR-5 的口径是名额不是座位）。
+        const countedAt = new Date();
+        const activeLocks = await tx.lock.count({
+          where: { holderId, releasedAt: null, expiresAt: { gt: countedAt } },
+        });
+
+        // 超限：跃迁那一行已写，抛错让整个事务回滚 —— 座位回到 available，账本不留新行。
+        if (activeLocks >= config.maxLocksPerHolder) {
+          throw lockLimitExceeded(config.maxLocksPerHolder);
+        }
+
+        // TTL 在**赢下跃迁之后**才算：挂在事务外算会把排队等锁的时间算进这 120s，
+        // 赢家的实际窗口被侵蚀（并发越大越明显）。
+        // 仍用应用时钟（ADR-2：expires_at 是唯一真相源），1.3 的扫描器与 3.1 的剩余时长
+        // 以同一个时钟比较，不与库时钟各执一词。
+        const expiresAt = new Date(Date.now() + config.lockTtlSeconds * 1000);
+
+        try {
+          const lock = await tx.lock.create({
+            data: { seatId, showId, holderId, expiresAt },
+            select: { id: true, seatId: true, expiresAt: true },
+          });
+
+          return { id: lock.id, seatId: lock.seatId, expiresAt: lock.expiresAt.toISOString() };
+        } catch (error) {
+          // 物理兜底被触发：该座位已有未释放的锁记录（数据不一致，或并发下另一条路径已写入）。
+          // 抛错让 Prisma 回滚整个事务，座位状态随跃迁一并撤销。
+          if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+            throw seatNotAvailable('locked');
+          }
+          throw error;
+        }
+      },
+      {
+        // 100 并发抢同一座位时，没抢到的请求会排在行锁后面。这里刻意压在 web 端 10s 请求超时之内
+        // （maxWait 3s + timeout 5s = 最坏 8s）：否则会出现「页面报超时，锁其实已提交」的假失败。
+        maxWait: 3_000,
+        timeout: 5_000,
+        // 显式声明：判定依赖「对方提交后重新求值 WHERE」，这正是 READ COMMITTED 的语义。
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      },
+    );
+  } catch (error) {
+    // advisory 锁把同一 holder 的请求排成队，队排得太长时会等到 maxWait（P2024）/ timeout（P2028），
+    // 写冲突是 P2034。这些与 cancelLock 同口径映射为可重试的 409，不以 500 暴露；原始 code 落日志。
+    if (isRetryableConflict(error)) {
+      const code = error instanceof Prisma.PrismaClientKnownRequestError ? error.code : 'unknown';
+      console.warn('[api] lockSeat 遇到可重试冲突，映射为 409', code, error);
+      throw concurrentConflict(error);
+    }
+    throw error;
+  }
 }
 
 /** 取消锁 200 的响应体：只说明「这把座位回到了可选」，不暴露曾由谁持有。 */

@@ -40,6 +40,12 @@ describe('config', () => {
     expect(config.lockSweepReleaseTimeoutMs).toBe(500);
   });
 
+  it('同一 holder 的有效锁上限钉死在 FR-5 的 4', () => {
+    // 写死字面量：lock-limit 用例按这个值拼「4 把成功、第 5 个 409」的夹具，
+    // 若这里跟着漂移，那些用例会退化成「与本值自洽」的恒真断言。
+    expect(config.maxLocksPerHolder).toBe(4);
+  });
+
   it('失败/跳过的重试退避：首次一个扫描周期，逐次翻倍，封顶 30 秒', () => {
     // 退避时长决定坏行多久后重新入队；lock-timeout 用例按「失败后 1s、再失败 2s、再失败 4s」
     // 的时序推进注入时钟来验证递增，这里漂移会让那条用例的时序全部错位。

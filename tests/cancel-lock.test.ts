@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { Prisma } from '../src/generated/prisma/client';
 import { prisma } from '../src/shared/db';
@@ -13,8 +13,24 @@ import { prisma } from '../src/shared/db';
  */
 const app = createApp();
 
-const CLIENT_A = 'test-client-0001';
-const CLIENT_B = 'test-client-0002';
+/**
+ * 每人一对全新的 clientId（`beforeEach` 里换）。
+ *
+ * 1.5 起「同一 holder 最多 4 把有效锁」是**跨场次的全局口径**（FR-5），而本文件的多个用例
+ * 故意把锁留着不取消（403 场景、500 场景、400 前置场景）。若整个文件复用同一对常量，
+ * 前面的用例会先把名额占满，后面的 `postLock` 就会得到 409 `LOCK_LIMIT_EXCEEDED` ——
+ * 那是限购在生效，不是取消逻辑回归。故每个用例独立身份，让「名额」不跨用例泄漏。
+ */
+let CLIENT_A = 'test-client-a01';
+let CLIENT_B = 'test-client-b01';
+let clientSeq = 1;
+
+beforeEach(() => {
+  clientSeq += 1;
+  const suffix = String(clientSeq).padStart(2, '0');
+  CLIENT_A = `test-client-a${suffix}`;
+  CLIENT_B = `test-client-b${suffix}`;
+});
 
 let showId: number | null = null;
 let otherShowId: number | null = null;

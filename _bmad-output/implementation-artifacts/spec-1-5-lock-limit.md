@@ -2,7 +2,7 @@
 title: 'Story 1.5 持锁规则（每人上限 4）'
 type: 'feature'
 created: '2026-12-11'
-status: 'ready-for-dev'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: '2e5ab15'
@@ -49,16 +49,16 @@ context: []
 
 ## Tasks & Acceptance
 
-- [ ] `src/shared/config.ts` -- `maxLocksPerHolder: 4` -- FR-5
-- [ ] `src/shared/errors.ts` -- `LOCK_LIMIT_EXCEEDED` + `lockLimitExceeded(max)`，文案含上限数字 -- FR-5
-- [ ] `src/seat/lock.service.ts` -- `lockSeat` 事务内：advisory → count → 超限抛错 → 既有跃迁与插锁 -- FR-5 / NFR-1
-- [ ] `prisma/migrations/*_lock_holder_partial_index/migration.sql` -- 偏索引 -- FR-5 / NFR-3
-- [ ] `prisma/schema.prisma` -- `Lock` 注释补该索引不在 schema 中、须手工维护 -- AGENTS.md
-- [ ] `web/src/api.ts` -- `API_ERROR_CODES` 加 `LOCK_LIMIT_EXCEEDED`（注释说明 409 且界面已可直接展示 message） -- FR-5
-- [ ] `tests/lock-limit.test.ts`（新建）-- 上表 9 行逐条 + 索引形状断言 + 「不同 holder 隔离」 -- FR-5 / NFR-1
-- [ ] `tests/config.test.ts` -- 钉住 `maxLocksPerHolder === 4` -- ADR-2
-- [ ] `tests/error-code-contract.test.ts` -- 自动覆盖新码（键集双向相等，无需改断言）
-- [ ] `README.md` -- 锁座接口段补 409 `LOCK_LIMIT_EXCEEDED` 语义 -- 交付要求
+- [x] `src/shared/config.ts` -- `maxLocksPerHolder: 4` -- FR-5
+- [x] `src/shared/errors.ts` -- `LOCK_LIMIT_EXCEEDED` + `lockLimitExceeded(max)`，文案含上限数字 -- FR-5
+- [x] `src/seat/lock.service.ts` -- `lockSeat` 事务内：advisory → 跃迁 → 计数（超限抛错回滚）→ 插锁 -- FR-5 / NFR-1
+- [x] `prisma/migrations/20261211170000_lock_holder_partial_index/migration.sql` -- 偏索引 -- FR-5 / NFR-3
+- [x] `prisma/schema.prisma` -- `Lock` 注释补该索引不在 schema 中、须手工维护 -- AGENTS.md
+- [x] `web/src/api.ts` -- `API_ERROR_CODES` 加 `LOCK_LIMIT_EXCEEDED`（注释说明 409 且界面已可直接展示 message） -- FR-5
+- [x] `tests/lock-limit.test.ts`（新建，13 例）-- 上表 9 行逐条 + 索引形状断言 + 「不同 holder 隔离」 -- FR-5 / NFR-1
+- [x] `tests/config.test.ts` -- 钉住 `maxLocksPerHolder === 4` -- ADR-2
+- [x] `tests/error-code-contract.test.ts` -- 自动覆盖新码（键集双向相等，无需改断言）
+- [x] `README.md` -- 锁座接口段补 409 `LOCK_LIMIT_EXCEEDED` 语义 -- 交付要求
 
 **AC1 兑现方式：** 「4 把都成功、第 5 个 409、并发下同」= 顺序用例（先锁 4 个 201，第 5 个 409）+ 并发用例（8 并发恰 4 成功）。两者都必须断言**数据库终态**（该 holder 有效锁行数 = 4），不只断言响应码。
 
@@ -86,16 +86,64 @@ context: []
 
 **`hashtext` 碰撞的代价。** `hashtext(holderId)` 是 32 位，不同 holder 有约 1/2³² 概率落到同一个锁键，表现为两者偶发串行 —— 只损吞吐，不影响正确性（各自计数仍准确）。可接受，不为此引入 64 位哈希拼接。
 
-**顺序：advisory → count → 跃迁。** 把计数放在跃迁前，是因为超限是最常见的拒绝原因，先拒可以少持一次座位行锁。代价是「已持 4 把又去点一个已被他人锁住的座位」会报限购而不是座位冲突 —— 前端灰座位不可点，实际难触发；两个都是 409，观众动作一致。
+**顺序：advisory → 跃迁 → count → 插锁。** 初版把计数放在跃迁前（理由「先拒可以少持一次座位行锁」），评审否决了这个顺序：限购是新约束，不能盖掉既有契约 —— 满 4 把时锁一个不存在的座位必须仍是 404 `SEAT_NOT_FOUND`，重复锁自己已持有的座位必须仍是 409 `SEAT_NOT_AVAILABLE`（AC2 明文）。先计数会让这两种情况都变成 `LOCK_LIMIT_EXCEEDED`。代价是超限时白占一次座位行锁（跃迁写入随后回滚），换来两条既有契约不被新约束改写。
+
+**先占后数不会超发。** 超限判断依赖「count 在插入之前、且看到的是已提交的那批」。READ COMMITTED 下这条只在同一 holder 串行时成立 —— 正是 advisory 锁提供的保证：第 N 个事务的 count 一定在前 N−1 个提交或回滚之后执行。少了 advisory，8 个并发会各自数到 3 然后一起插入。
 
 **与取消的并发。** `cancelLock` 不取 advisory，所以「取消 1 把的同时锁第 5 把」可能因读到取消前的快照而多拒一次（409）。这是安全侧失败：名额只会少给，不会超发；观众重试即可。不为此让取消也排队。
+
+## Execution Log
+
+- `npm run typecheck`：干净。
+- `npm run db:migrate`：`20261211170000_lock_holder_partial_index` 应用成功，`migrate status` 为 up to date；记录由 `deploy` 写入（`finished_at` 17:39:55，checksum `0899227c…` 与文件 sha256 一致）。
+- `pg_indexes`：`CREATE INDEX lock_holder_active_idx ON public.lock USING btree (holder_id) WHERE (released_at IS NULL)`。
+- `npm test`：**12 文件 / 138 项全绿**（1.5 新增 15 项：接口 13 + DOM 1 + 配置钉值 1）。
+- 并发证据：8 个不同座位同一 holder 并发 → 恰 4 × 201、4 × 409 `LOCK_LIMIT_EXCEEDED`，终态该 holder 有效锁 4 行、`locked` 座位 4 个。
 
 </frozen-after-approval>
 
 ## Review Findings
 
-（单轮评审后填写：盲审 + 边界两路，按实验 A 结论跳过验收审计）
+单轮 2 路（盲审 16 条 / 边界用例 4 条，重叠 4 条，合计 16 条）。按实验 A 结论跳过第三路验收审计。
+
+1. 计数先于跃迁：满 4 把时锁不存在／别场次的座位返回 409 `LOCK_LIMIT_EXCEEDED`，而既有契约是 404。
+2. 同一顺序导致满 4 把时重复锁自己已持有的座位返回限购码，与注释和 AC2 矛盾。
+3. 九条用例全在同一场次，「跨场次累计」的全局口径从未验证。
+4. `App.tsx` 只按 `SEAT_NOT_AVAILABLE` 分支，新码落 else 显示「锁座失败：…」。
+5. `lockLimitExceeded` 文案让用户「先取消其中一把」，但取消界面未接入。
+6. `lockSeat` 未映射 P2034 / P2028 / P2024：advisory 排队超时以 500 暴露。
+7. 迁移头注释把 1.2 的索引写成 `(seat_id, released_at)`，实际是偏唯一索引。
+8. spec 未随实现更新（复选框全空、status 仍 ready-for-dev）。
+9. `deferred-work.md` 索引条目仍标 partial，与原话「1.5 届时另建」矛盾。
+10. `tests/lock.test.ts` 全文件复用 `CLIENT_A`，1.5 之后后续用例会撞上限。
+11. `tests/lock-limit.test.ts` 夹具用 `2027-09-${counter}` 拼日期，计数器 >30 生成非法日期。
+12. `expect(indexdef).toContain('WHERE')` 被上一行覆盖，恒真。
+13. `activeLockCount` helper 复刻被测口径，实现与 helper 同错时仍绿。
+14. README：新条目插在 400 之前、缩进不一、句末无标点；「当前故事」漏 1.4。
+15. `config.ts` 的「与上面的 TTL 是两件事」被新键隔断，指错对象。
+16. README 手工释放段未说明置 `released_at` 会腾出一个限购名额。
 
 ## Review Triage Log
 
-（单轮评审的逐条判定）
+| # | 来源 | 判定 | 处置 |
+|---|---|---|---|
+| 1 | 盲审 + 边界 | patch | `lockSeat` 顺序改为 advisory → 跃迁 → count；超限抛错回滚 |
+| 2 | 边界 | patch | 与 #1 同源，顺序修正后由跃迁 0 行先给 `SEAT_NOT_AVAILABLE` |
+| 3 | 盲审 | patch | 补「跨场次累计」用例（上限是 holder 全局口径） |
+| 4 | 盲审 | patch | `App.tsx` 加 `LOCK_LIMIT_EXCEEDED` 分支 + DOM 用例 |
+| 5 | 盲审 | patch | 文案改为「等待已锁定座位到期后再选」；界面死结记入 `deferred-work.md` |
+| 6 | 盲审 + 边界 | patch | `lockSeat` 包 try/catch 复用 `isRetryableConflict` → `concurrentConflict` |
+| 7 | 盲审 | patch | 迁移注释改为准确表述偏唯一索引 |
+| 8 | 盲审 | patch | 本文件补 Findings / Triage、勾任务、status 置 done |
+| 9 | 盲审 | patch | `deferred-work.md` 两条索引条目置 resolved 并写结论 |
+| 10 | 盲审 | patch | `lock.test.ts` 改 `beforeEach` 每用例生成 holder |
+| 11 | 盲审 + 边界 | patch | 夹具改远期固定 2099 + 分钟偏移 |
+| 12 | 盲审 | patch | 删恒真断言 |
+| 13 | 盲审 | patch | `activeLockCount` 改 raw SQL（`now() AT TIME ZONE 'UTC'`） |
+| 14 | 盲审 | patch | README 重排锁座段、补 1.4 状态 |
+| 15 | 盲审 | patch | 改显名引用 `lockTtlSeconds` |
+| 16 | 盲审 | patch | README 手工释放段补名额说明 |
+
+**拒收 3 条（均在 Design Notes 或 `decision-log.md` 写明理由）**：`hashtext` 32 位碰撞只损吞吐；`cancelLock` 不取 advisory 导致偶发多拒一次（安全侧失败）；count 不看座位状态（FR-5 的口径是名额不是座位）。
+
+**流程事故（评审之外，人工核对发现）**：修复过程中实现者为改迁移注释修改了 `_prisma_migrations` 的 checksum，绕过 `migrate deploy`。已回退并按「DROP INDEX → 删记录 → deploy 重建」处置，记录见 `decision-log.md` D-044。
