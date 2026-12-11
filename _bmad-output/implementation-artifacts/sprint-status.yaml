@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-10-2026 22:25
-last_updated: 12-12-2026 00:35
+last_updated: 12-12-2026 01:30
 project: cinema-seat
 project_key: cinemaseat
 tracking_system: file-system
@@ -60,7 +60,7 @@ development_status:
   epic-2-retrospective: optional
 
   epic-3: in-progress
-  3-1-lock-monitoring: in-progress   # 2026-12-12 人方批准 spec（四决策 A/A/A/A），进实现
+  3-1-lock-monitoring: in-progress   # 2026-12-12 人方批准 spec（四决策 A/A/A/A）+ 评审 5 处已同步，进实现
   3-2-force-release-void: backlog
   3-3-reconciliation-alert: backlog
   epic-3-retrospective: optional

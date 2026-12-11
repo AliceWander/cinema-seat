@@ -2,10 +2,10 @@
 title: 'Story 3.1 锁座实时监控（持锁列表 + /health 聚合健康）'
 type: 'feature'
 created: '2026-12-12'
-status: 'ready-for-dev' # 冻结块 2026-12-12 人方批准；评审 5 处矛盾经人方授权后已同步
+status: 'in-progress'
 route: 'dispatch'
 review_loop_iteration: 0
-baseline_commit: 'd3bd434'
+baseline_commit: '7c9f211'
 context:
   - '{project-root}/AGENTS.md'
 ---
