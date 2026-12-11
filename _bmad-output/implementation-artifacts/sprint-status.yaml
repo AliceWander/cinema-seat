@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-10-2026 22:25
-last_updated: 12-11-2026 20:55
+last_updated: 12-11-2026 21:26
 project: cinema-seat
 project_key: cinemaseat
 tracking_system: file-system
@@ -51,7 +51,7 @@ development_status:
 
   epic-2: in-progress
   2-1-create-order-from-lock: done
-  2-2-mock-payment-gateway: ready-for-dev
+  2-2-mock-payment-gateway: review
   2-2b-payment-ui: backlog       # 2.2 拆出的前端接入（支付页 + mine 跨域合并），spec 待写
   2-3-payment-success-ticketing: backlog
   2-4-payment-fail-release: backlog

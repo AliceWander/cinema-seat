@@ -11,8 +11,8 @@ export interface SeatTransition {
 /**
  * 允许的跃迁（FR-5 状态机的应用层白名单）：
  * - available → locked：锁座（1.2）
- * - locked → available：回收（1.3）/ 取消（1.4）/ 支付失败释放（2.4）
- * - locked → sold：出票（2.3）
+ * - locked → available：回收（1.3）/ 取消（1.4）/ 支付失败释放（2.2 的结算 fail 分支）
+ * - locked → sold：出票（2.2 的结算 success 分支）
  * 其余一律拒绝：`available → sold` 是不经持锁的非法跃迁（FR-5 明文举例）。
  */
 const ALLOWED_TRANSITIONS: ReadonlySet<string> = new Set(['available→locked', 'locked→available', 'locked→sold']);

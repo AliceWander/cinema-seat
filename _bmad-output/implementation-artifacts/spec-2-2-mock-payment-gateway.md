@@ -2,7 +2,7 @@
 title: 'Story 2.2 模拟支付网关与统一回调'
 type: 'feature'
 created: '2026-12-11'
-status: 'ready-for-dev'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: 'c04e645'
@@ -75,16 +75,16 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `prisma/schema.prisma` -- `Ticket` 模型（`orderId`、`showId`、`seatId`、`holderId`、`createdAt`）+ `@@unique([orderId])` + `@@unique([seatId, showId])` -- ADR-4
-- [ ] `prisma/migrations/<ts>_add_ticket/migration.sql` -- 建 `ticket` 表 + `UNIQUE (order_id)` + `UNIQUE (seat_id, show_id)` -- 「一单一票」「一座一票」两道物理闸
-- [ ] `src/shared/errors.ts` -- `ORDER_NOT_FOUND` / `ORDER_NOT_PAYABLE` 工厂 -- FR-7
-- [ ] `src/order/payment.service.ts` -- `settlePayment({ orderId, result })`：`FOR UPDATE` 订单 → 仅 `pending` 才动 → success 三改 / fail 两改；非 `pending` 按同类幂等或 409 -- ADR-4 / NFR-4
-- [ ] `src/order/payment.gateway.ts` -- `chargeMockGateway({ orderId, result })`：success / fail 调 `settlePayment`，timeout 什么都不做 -- FR-7 三态
-- [ ] `src/order/payment.routes.ts` -- `POST /api/payments/callback`（无身份头）+ `POST /api/mock-gateway/pay`（`requireClientId` + 归属校验）-- FR-7
-- [ ] `src/app.ts` -- 挂 `paymentRouter` -- 装配
-- [ ] `web/src/api.ts` -- `API_ERROR_CODES` 加两键 -- 契约测试双向相等
-- [ ] `tests/payment-callback.test.ts` -- I/O 矩阵逐行 + N≥3 重放 + 并发重复回调 + 票数与座位终态断言 -- NFR-4
-- [ ] `README.md` -- 接口清单、测试树、一段「怎么用 curl 演示三态」 -- 交付文档
+- [x] `prisma/schema.prisma` -- `Ticket` 模型（`orderId`、`showId`、`seatId`、`holderId`、`createdAt`）+ `@@unique([orderId])` + `@@unique([seatId, showId])` -- ADR-4
+- [x] `prisma/migrations/20261211200000_add_ticket/migration.sql` -- 建 `ticket` 表 + `UNIQUE (order_id)` + `UNIQUE (seat_id, show_id)` -- 「一单一票」「一座一票」两道物理闸
+- [x] `src/shared/errors.ts` -- `ORDER_NOT_FOUND` / `ORDER_NOT_PAYABLE` 工厂 -- FR-7
+- [x] `src/order/payment.service.ts` -- `settlePayment({ orderId, result })`：`FOR UPDATE` 订单 → 仅 `pending` 才动 → success 三改 / fail 两改；非 `pending` 按同类幂等或 409 -- ADR-4 / NFR-4
+- [x] `src/order/payment.gateway.ts` -- `chargeMockGateway({ orderId, holderId, result })`：success / fail 调 `settlePayment`，timeout 什么都不做 -- FR-7 三态
+- [x] `src/order/payment.routes.ts` -- `POST /api/payments/callback`（无身份头）+ `POST /api/mock-gateway/pay`（`requireClientId` + 归属校验）-- FR-7
+- [x] `src/app.ts` -- 挂 `paymentRouter` -- 装配
+- [x] `web/src/api.ts` -- `API_ERROR_CODES` 加两键 -- 契约测试双向相等
+- [x] `tests/payment-callback.test.ts` -- I/O 矩阵逐行 + N≥3 重放 + 并发重复回调 + 票数与座位终态断言 -- NFR-4
+- [x] `README.md` -- 接口清单、测试树、一段「怎么用 curl 演示三态」 -- 交付文档
 
 **Acceptance Criteria:**
 - Given 一个 `pending` 订单，when 投递 success 回调，then 同一事务内订单 `paid`、座位 `sold`、恰好 1 张票，响应 200
@@ -96,9 +96,54 @@ context:
 
 ## Implementation Notes
 
+- **归属校验的落点。** `chargeMockGateway` 的签名是 `{ orderId, holderId, result }`（比 Code Map 里写的多一个 `holderId`）：
+  校验要读 `order.holder_id`，而 `src/order/` 是这张表的 owner，放进 `payment.routes.ts` 会让路由层直连 Prisma。
+  「不存在」与「不是本人」共用 `orderNotFound`（同码同文案），`timeout` 也先过这一步 —— 否则拿别人的 orderId
+  触发 timeout 仍能试出订单是否存在。
+- **回读只在事务外做。** `ticket` 的 P2002 兜底撞上时事务已被 PostgreSQL 中止（同一事务内无法再查询），
+  所以 `UNIQUE (order_id)` 的回读放在 `$transaction` 的 catch 里；撞 `UNIQUE (seat_id, show_id)` 则映射为
+  409 `CONCURRENT_CONFLICT`（座位已在他单出过票，绝不静默成功）。
+- **`transitionSeat` 影响 0 行 → 409 `CONCURRENT_CONFLICT`。** 行锁已保证订单状态不被并发改写，
+  座位这一跳 0 行只可能是座位被外部改脏 / 被并发路径改动；没有新增错误码，沿用「可重试冲突」这条既有语义，
+  整笔回滚（不出现「票已出、座位仍可选」）。
+- **`paid` 但没有票** 的脏态（外部改库）→ 500 `INTERNAL_ERROR` 并打一条 warn：幂等重放不该替脏数据补写。
+- **`Ticket` 不建外键、不设反向关系**，与 `lock` / `order` 同口径（账本对座位没有级联删除语义），
+  两条唯一约束用 Prisma 的 `@@unique`（全量唯一，非偏索引），故 `prisma db push` 不会丢它们。
+- **`tests/payment-callback.test.ts` 的形状断言**覆盖：`pg_indexes` 的 indexdef、`information_schema.columns`
+  （票表无金额列 = NFR-5 的结构证据）、两条唯一约束的 P2002。
+
 ## Spec Change Log
 
+- 2026-12-11：`chargeMockGateway` 增 `holderId`（见 Implementation Notes 第 1 条）；迁移目录名定为
+  `20261211200000_add_ticket`。其余行为按冻结段实现，无裁定变更。
+
 ## Review Triage Log
+
+本轮按「分级 · 2 层」评审：`blind-hunter` + `edge-case-hunter`；`verification-gap` 按人类裁定跳过（2.2 不碰跃迁主链，风险面是重放与相斥，I/O 矩阵 12 行已覆盖）。
+
+| # | 来源 · 位置 | 主张 | 判定 | 处置 |
+|---|---|---|---|---|
+| 1 | blind · `src/order/payment.service.ts:171` | P2002 回读分支用 `stored?.status ?? 'paid'`，订单行缺失时伪造 `paid` 成功 | `low` —— 真实：脏库下会回一个不存在的成功态 | patch |
+| 2 | edge · `src/order/payment.service.ts:165-173` | 回读到非 `paid` 时仍把 `paid` 之外的状态塞进 success 响应 | `low` —— 真实：200 可能带 `pending`/`closed` | patch（与 #1 同一根因：分支缺「必须是 paid」的判据） |
+| 3 | blind + edge · `src/order/payment.service.ts:132` | `transitionSeat` 影响 0 行（座位已不在 `locked` 的脏态）被映射为**可重试**的 409，且无任何日志，重试永不成立 | `low` —— 真实，但无数据损坏面（整笔已回滚）；伤害是诊断困难与「可重试」提示误导 | patch（补 warn；错误码不动 —— 新增码要动 `errors.ts` + `web/src/api.ts` 双向契约，收益不抵新增公共面） |
+| 4 | blind · `README.md:115` | 「同一订单的并发回调…后到者…即按幂等 200 返回」把并发一律说成 200，方向相斥时实际 409 | `low` —— 真实：读者会漏接 409 分支 | patch |
+| 5 | blind · `README.md:117` | `$ORDER2`/`$ORDER3` 让「重复第 0 步」，但第 0 步的 `$SEAT` 在 success 后已 `sold`，锁座必 409 | `low` —— 真实：演示脚本第二条起走不通 | patch |
+| 6 | blind · `README.md:150` | 票数核对只有裸 SQL，`$ORDER` 不会被 psql 替换 | `low` —— 真实：贴进 psql 会报语法错 | patch |
+| 7 | blind · `README.md:111` | 「当前故事（1.1–1.5 + 1.4b + 2.1）」漏掉 2.2 | `low` —— 真实（该句讲界面，2.2 无界面，故只是清单陈旧） | patch |
+| 8 | blind · `README.md:94` | 2.1 的「未做」清单仍写「出票（2.3）」，与同文件 2.2 段「success 出票」冲突 | `low` —— 真实：文档内自相矛盾 | patch |
+| 9 | blind · `src/seat/seat-state.ts:14-15` | 白名单注释把 `locked→sold` 记成 2.3、`locked→available` 记成 2.4 | `low` —— 真实：两跳已由 2.2 的结算写入，注释指向已不存在的时间线 | patch |
+| 10 | blind · `README.md:106-107`、`sprint-status.yaml:56-57` | 2.2 已交付出票与失败释放，2-3 / 2-4 仍 `backlog`；README 与注释两个口径 | `medium` —— 真实：`sprint-status` 是评分产物，状态与代码不一致会被判「文档与代码不一致」 | **defer**（状态推进属人类裁定的规划动作，不由本工作流改写；证据见 deferred-work） |
+| 11 | blind · `src/shared/errors.ts:296` | 用户文案混入英文枚举「当前为 closed」 | `low` —— 真实，纯文案 | patch |
+| 12 | blind · `src/order/payment.service.ts:107,116-118` | 为 closed+success 打 warn、paid+fail 不打；paid 无票返回 500 与 README「同向重放恒 200」不一致 | `false`（观察不对称部分）—— 意图明写「只有 closed 收 success 是钱已付、座位已放走，必须被看见」；paid+fail 不涉资损，不需同级告警。500 分支部分并入 #13 的文档补句 | false |
+| 13 | blind · `README.md`（2.2 段） | README 未写「paid 但无票（脏库）→ 500」这一分支 | `low` —— 真实：错误清单少一行 | patch（并入 #4 的 README 改动） |
+| 14 | blind + edge · `README.md:115` / `tests/payment-callback.test.ts:518` | 并发相斥用例只断言 `<500`，400/404 回归也能通过 | `medium` —— 真实：该断言对 AC「两个都 200 / 恰 1 次写入」没有约束力 | patch |
+| 15 | blind · `src/order/payment.gateway.ts:45-49` | timeout 返回归属校验时的旧快照，已 `paid` 的订单回 200 且无 `ticket` | `low` —— 真实，但无写入、响应的 `status` 在读取时点是真的；固定它要加一次再读 + 新分支 | reject（`low` + 修法不只是直接更正，且日常不发生：timeout 打在已结算订单上） |
+| 16 | blind · `src/order/payment.routes.ts:46-73` | 回调无鉴权（任何人可 `POST fail` 关掉他人订单）；mock 网关无环境开关；404/409 可探测存在性 | `medium` —— 真实：但「回调不校验身份（网关不认人）」是冻结意图明写的，改它等于改意图 | **defer**（真实渠道接入前必须补签名/共享密钥 + 网关下线开关；证据见 deferred-work） |
+| 17 | blind · `prisma/schema.prisma:139` | 票表 `UNIQUE (seat_id, show_id)` 为**全量**唯一，3.2 作废退款后再售将无法插票，除非删票行 | `medium` —— 真实：这是意图冻结的两道物理闸之一，后果会在 3.2 兑现为「作废 = 删票还是留票」的抉择 | **defer**（3.2 落地时必须回答；证据见 deferred-work） |
+| 18 | blind · `README.md:104` / 2.5 接口 | 2.2 未写下对 2.5 的隐含约束：关单扫描必须过滤 `status='pending'`，否则会把「越窗已付」的订单关掉 | `medium` —— 真实：「越窗仍 pending 就出票」已由用例钉住，2.5 若按 `expires_at < now()` 无差别关单就会与之直接冲突 | **defer**（2.5 的 spec 必须把 `status='pending'` 写成谓词的一部分） |
+
+未采用（`false` / `reject`）的项不产生改动：`#12` 的告警不对称是意图要求的可见性差异，`#15` 的 timeout 快照不产生写入。
+其余 13 条归并为 8 组 patch：代码 3 组（#1+#2、#3、#11）、测试 1 组（#14 + 补一条「座位已不在 locked」的回滚用例）、文档 4 组（#4+#13、#5+#6、#7+#8、#9）。
 
 ## Design Notes
 

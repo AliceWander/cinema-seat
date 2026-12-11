@@ -28,6 +28,12 @@ export const API_ERROR_CODES = {
   // 下单被拒（409）：本人已为该座位下过单。**错误体顶层还带 `order: { id, status, expiresAt }`**
   // （后端 AppError.details 展开），前端据此跳回支付页；P2002 兜底触发时没有该字段。
   ORDER_ALREADY_EXISTS: 'ORDER_ALREADY_EXISTS',
+  // 支付（Story 2.2）：订单不存在（404）。网关发起支付时「别人的订单」也是这个码 ——
+  // 前端不该据此区分「不存在」与「不是你的」。
+  ORDER_NOT_FOUND: 'ORDER_NOT_FOUND',
+  // 支付回调（409）：订单已 closed 却收到 success（钱已付、座位已放走），或已 paid 却收到 fail。
+  // 同向重放是幂等 200，不会落在这里；所以这个码出现即代表「状态与这笔支付相斥」，需人工介入。
+  ORDER_NOT_PAYABLE: 'ORDER_NOT_PAYABLE',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;

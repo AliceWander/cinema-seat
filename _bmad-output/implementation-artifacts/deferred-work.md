@@ -124,3 +124,25 @@
   status: open（留给 3.2 / 3.3）
   summary: 已 `closed` 的订单收到 success 回调时，2.2 只返回 409 `ORDER_NOT_PAYABLE`，不落退款记录、不告警。
   evidence: ADR-4 的字面是「拒绝出票 + 生成退款记录 + 告警」。2.2 的裁定是先只做「拒绝」：退款记录表 `refund_record` 与告警通道由 Story 3.2（作废与退款登记）/ 3.3（对账告警）建立，此刻仓里没有任何消费方，提前建表会多一份无人读取的账本，也让 3.2 的表结构被一次无消费的推断钉死（与 D-015「不做 mock 退款回调、不为闭环而闭环」同口径）。代价是「钱已付、座位已放走」这类异常在 2.2 阶段只能被日志与 409 响应看见；3.3 对账落地后应把这条纳入告警范围。
+
+以下为 2.2 评审（盲审 + 边界 2 层）拆出的遗留（2026-12-11）。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-2-mock-payment-gateway.md`
+  status: open（待人类裁定进度账）
+  summary: 2.2 已交付「支付成功出票」与「支付失败释放」，但 `sprint-status.yaml` 的 `2-3-payment-success-ticketing` 与 `2-4-payment-fail-release` 仍是 `backlog`。
+  evidence: 出票（`ticket` 表 + `settlePayment` 的 success 三步）与失败释放（fail 两步）都在 2.2 的 diff 里，两条故事的实际工作量为零。留 `backlog` 会让 sprint 状态与代码不一致（评分红线「文档与代码不一致」），也会让人误以为还有两条未开工的故事。处置：由人类决定是标 `done` 并注明「由 2.2 一并交付」，还是把两条故事重定义为 2.2 之外的增量（例如 2.3 只做「票查询口径」）。这项工作流不替人类改写进度账。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-2-mock-payment-gateway.md`
+  status: open（接真实渠道前必须补）
+  summary: `POST /api/payments/callback` 无任何鉴权，任何人可投递 `{result:'fail'}` 关掉他人订单；mock 网关端点也没有环境开关。
+  evidence: 冻结意图明写「回调入口不校验身份（网关不认人）」，故 2.2 不补签名/共享密钥是遵意而非遗漏。代价是：回调端点等于一个「按 orderId 改状态」的公开写入口，且 `409 ORDER_NOT_PAYABLE` 与 `404 ORDER_NOT_FOUND` 可被用来探测订单是否存在/是否已支付（网关侧的归属校验对回调侧不适用）。接真实渠道时必须加签名校验（HMAC + 时间戳防重放）与网关下线开关；单影院内网演示可接受，但不能原样上线。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-2-mock-payment-gateway.md`
+  status: open（3.2 落地时必须回答）
+  summary: 票表的 `UNIQUE (seat_id, show_id)` 是**全量**唯一，Story 3.2 作废退款后再售同一座位会插不进第二张票，除非作废时删除票行。
+  evidence: 2.2 的冻结边界把「一座一票」定为全量唯一（不是偏索引），因为它要当超卖的最终闸；这同时意味着票是「一辈子一张」的账本。3.2 的作废要么删票行（丢历史），要么把唯一约束改成偏索引 `WHERE voided_at IS NULL`（要新迁移 + 新列）。2.2 不预判这个形状，只保证此刻的闸是真的（`tests/payment-callback.test.ts` 有 P2002 用例）。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-2-mock-payment-gateway.md`
+  status: open（2.5 的 spec 必须写成谓词）
+  summary: 2.5 的关单扫描必须只扫 `status = 'pending'` 且已超窗的订单，否则会把「越过 300s 但已付」的订单关掉。
+  evidence: 2.2 裁定「判定只认订单状态，不看 `expires_at`」：越窗但 2.5 还没关单时回调照样出票（用例「越过 300s 但订单仍 pending…先到者赢」）。若 2.5 按 `expires_at < now()` 无差别关单，就会把刚付完的 `paid` 订单改成 `closed`，等于「钱收了、座位放走」。扫描器与回调共用同一条 ADR-4 骨架（`FOR UPDATE` 订单行 → 见 `pending` 才动）时此风险自然消失，2.5 的 spec 应把它写成第一条边界。

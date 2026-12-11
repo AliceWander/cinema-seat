@@ -111,3 +111,31 @@ model Order {
   @@index([status, expiresAt])
   @@map("order")
 }
+
+/// 票（Epic 2 / Story 2.2）。支付成功回调在**同一事务**里插一张，此后不再改。
+///
+/// 与 `lock` / `order` 同口径：**不建外键、不设反向关系** —— 账本对座位没有级联删除语义，
+/// 座位状态的唯一真相仍是 `seat.status`（ADR-3），删场次不该静默删票。
+///
+/// **不存金额**：`ticket → order.amount_cents` 是金额的唯一来源（NFR-5）。票上再冗余一份就有
+/// 第二个真相，Story 3.3 对账时无法判断该信哪一个。
+///
+/// 两道物理闸（本 schema 能表达的**全量**唯一，故直接写在模型上，不走迁移里的手写偏索引）：
+/// - `@@unique([orderId])`：一单一票，也是回调幂等的物理兜底（ADR-4 的幂等键 = `order_id`）；
+///   撞 P2002 说明这张订单已出过票，按幂等成功返回（见 `src/order/payment.service.ts`）。
+/// - `@@unique([seatId, showId])`：一座一票，防止同一座位被两张订单各出一张票（超卖的最终闸）。
+/// 两条都在迁移 `20261211200000_add_ticket` 里以 `UNIQUE` 索引落库。
+model Ticket {
+  id        Int      @id @default(autoincrement())
+  /// 幂等键（ADR-4）。
+  orderId   Int      @map("order_id")
+  showId    Int      @map("show_id")
+  seatId    Int      @map("seat_id")
+  /// 持票人：与 `order.holder_id` 同源（下单时的 `X-Client-Id`），出票时从订单抄来。
+  holderId  String   @map("holder_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([orderId])
+  @@unique([seatId, showId])
+  @@map("ticket")
+}

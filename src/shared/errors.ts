@@ -46,6 +46,19 @@ export const ErrorCodes = {
    * 物理兜底（P2002）触发时也映射成本码，但**不带**摘要：那一刻没有可复用的本人订单可断言。
    */
   ORDER_ALREADY_EXISTS: 'ORDER_ALREADY_EXISTS',
+  /**
+   * 支付回调 / 网关发起支付（Story 2.2）：订单不存在（404）。
+   * 两个入口共用：回调是网关投递的，网关发起支付时则**用它一并覆盖「别人的订单」** ——
+   * 非本人订单与不存在的订单必须是同一个码、同一句文案，否则「猜 orderId」就能探测出谁下了单。
+   */
+  ORDER_NOT_FOUND: 'ORDER_NOT_FOUND',
+  /**
+   * 支付回调（Story 2.2）：订单已不在 `pending`，且**与本次回调方向相斥**（409）。
+   * 只有两种形态：已 `closed` 收到 success（钱已付、座位已放走）、已 `paid` 收到 fail（座位已售、不能释放）。
+   * 同向重放是幂等 200，不落在这里（见 `src/order/payment.service.ts` 的判定表）。
+   * 必须显式失败：静默 200 会把「钱已付、票没出」埋进日志里 —— 退款记录与告警属 3.2 / 3.3。
+   */
+  ORDER_NOT_PAYABLE: 'ORDER_NOT_PAYABLE',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -247,6 +260,42 @@ export function orderAlreadyExists(order?: {
         expiresAt: order.expiresAt.toISOString(),
       } satisfies OrderSummary,
     },
+  );
+}
+
+/**
+ * 支付：订单不存在（404）。
+ * 网关发起支付时「别人的订单」也走这里 —— 两者对外必须是同一个码、同一句文案，
+ * 否则换个 `orderId` 就能试出谁的订单存在（spec 的「不泄漏存在性」）。
+ * 文案不回显任何订单内容（连座位号都不给）。
+ */
+export function orderNotFound(orderId: number): AppError {
+  return new AppError(ErrorCodes.ORDER_NOT_FOUND, 404, `订单不存在：${orderId}`);
+}
+
+/**
+ * 支付回调：订单状态与回调方向相斥（409）。
+ *
+ * 两种形态都必须**显式失败**，不能被幂等 200 吞掉：
+ * - 已 `closed` 收到 success：钱已付、座位已放走 —— 拒绝出票，但必须让人看见（退款记录 / 告警属 3.2 / 3.3）；
+ * - 已 `paid` 收到 fail：座位已售出，绝不能被打回 `available`。
+ * 同向重放（已 paid 再来 success、已 closed 再来 fail）**不落在这里**，那是幂等 200。
+ */
+export function orderNotPayable(
+  orderId: number,
+  detail: { currentStatus: OrderSummary['status']; result: 'success' | 'fail' },
+): AppError {
+  const reason =
+    detail.result === 'success'
+      ? '无法出票（如已扣款请联系影院处理）'
+      : '无法按失败处理（座位已出票）';
+  // 文案带上当前状态，便于日志与前端区分两种相斥形态；错误体形状仍是纯 `{ error }`（不带 details）。
+  // 状态词用中文（枚举值只在 `code` 与日志里出现）：这句话直接展示给观众，不该露出 `closed` / `paid`。
+  const statusText = detail.currentStatus === 'closed' ? '已关闭' : '已支付';
+  return new AppError(
+    ErrorCodes.ORDER_NOT_PAYABLE,
+    409,
+    `订单 ${orderId} 当前${statusText}，${reason}`,
   );
 }
 
