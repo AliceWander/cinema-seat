@@ -44,6 +44,15 @@ export const config = {
    */
   maxLocksPerHolder: 4,
   /**
+   * 订单支付窗口（秒，FR-10 / ADR-2：定死 300，不做环境变量可调）。
+   *
+   * 「接管时刻 + 本值 = 订单 `expires_at`」，与锁 TTL 是**两套窗口的移交**而不是叠加：
+   * 下单那一刻锁的 `released_at` 置位，计时权从 `lock.expires_at`（120s）交给订单的支付窗口（300s），
+   * 回收扫描器此后不再看这条锁（见 ADR-2 与 `src/seat/lock-sweeper.ts`）。
+   * 时间一律用应用进程时钟 `new Date()`，与写 `expires_at` 同源；不用 SQL `now()`（列无时区，会差 8 小时）。
+   */
+  orderPaymentWindowSeconds: 300,
+  /**
    * 回收扫描周期（毫秒）：**与 `lockTtlSeconds` 是两件事** —— TTL 决定「锁能活多久」，
    * 这个值决定「到期后多久被扫到」。NFR-2 的「到期点 + 一个扫描周期内回到可选」
    * 由它负责；ADR-2 定死 1s，不做环境变量可调。

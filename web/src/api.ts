@@ -17,6 +17,17 @@ export const API_ERROR_CODES = {
   // 事务级并发冲突（409，可重试）：事务已回滚、状态多半没变。与 SEAT_NOT_AVAILABLE 分开，
   // 否则「稍后重试」会被显示成「座位/锁已不在」。
   CONCURRENT_CONFLICT: 'CONCURRENT_CONFLICT',
+  // 下单（Story 2.1）：该座位没有「本人的有效锁」（400）—— 从没锁过 / 已取消 / 锁在别人名下。
+  // 对观众只有一个出路：回去重新锁座，故界面不必区分这三者。
+  NO_ACTIVE_LOCK: 'NO_ACTIVE_LOCK',
+  // 下单被拒（409）：本人的锁已过期、扫描器还没回收。与 NO_ACTIVE_LOCK 分开措辞
+  // （「锁已超时」而不是「没有锁」），观众才不会以为自己点错了座位。
+  LOCK_EXPIRED: 'LOCK_EXPIRED',
+  // 下单被拒（409）：座位当前不是 locked（脏数据兜底）。正常流程走不到。
+  SEAT_NOT_LOCKED: 'SEAT_NOT_LOCKED',
+  // 下单被拒（409）：本人已为该座位下过单。**错误体顶层还带 `order: { id, status, expiresAt }`**
+  // （后端 AppError.details 展开），前端据此跳回支付页；P2002 兜底触发时没有该字段。
+  ORDER_ALREADY_EXISTS: 'ORDER_ALREADY_EXISTS',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -24,23 +35,38 @@ export const API_ERROR_CODES = {
 /** 不是后端契约的一部分：响应体不是 JSON 时的本地兜底码，故不入 API_ERROR_CODES。 */
 export const LOCAL_ERROR_CODE = 'UNKNOWN';
 
+/**
+ * `ORDER_ALREADY_EXISTS` 的错误体**顶层**额外带的订单摘要（后端 `AppError.details` 展开成
+ * `{ error, order }`）。其余错误体的形状仍是纯 `{ error }`，故这里只加一个可选字段。
+ * 用途：刷新页面 / 重复提交后，前端靠它找回订单 id 并跳回支付页（2.6 的查询接口还没做）。
+ */
+export interface ErrorOrderSummary {
+  id: number;
+  status: 'pending' | 'paid' | 'closed';
+  expiresAt: string;
+}
+
 interface ApiErrorBody {
   error: { code: string; message: string };
+  order?: ErrorOrderSummary;
 }
 
 /**
  * 带业务错误码的 API 错误。`code` 是后端 src/shared/errors.ts 的稳定契约，
  * 前端据此分支（如 SEAT_NOT_AVAILABLE → 「已被选择」），不去解析 message 文案。
+ * `order` 只在 `ORDER_ALREADY_EXISTS` 上出现（见 `ErrorOrderSummary`）。
  */
 export class ApiError extends Error {
   readonly code: string;
   readonly status: number;
+  readonly order: ErrorOrderSummary | undefined;
 
-  constructor(message: string, code: string, status: number) {
+  constructor(message: string, code: string, status: number, order?: ErrorOrderSummary) {
     super(message);
     this.name = 'ApiError';
     this.code = code;
     this.status = status;
+    this.order = order;
   }
 }
 
@@ -48,7 +74,13 @@ async function readError(response: Response): Promise<ApiError> {
   try {
     const body = (await response.json()) as ApiErrorBody;
     if (body.error?.code) {
-      return new ApiError(body.error.message ?? '请求失败', body.error.code, response.status);
+      // 顶层 `order` 原样透传：只有 ORDER_ALREADY_EXISTS 有，其它错误为 undefined。
+      return new ApiError(
+        body.error.message ?? '请求失败',
+        body.error.code,
+        response.status,
+        body.order,
+      );
     }
   } catch {
     // 响应不是 JSON 时退回状态码描述

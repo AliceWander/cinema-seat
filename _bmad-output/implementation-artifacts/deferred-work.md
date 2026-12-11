@@ -91,3 +91,24 @@
   status: open（口径已声明，不修）
   summary: 限购可被清除 `localStorage` 或换浏览器绕过，因为 `holderId` 就是客户端自报的 `X-Client-Id`。
   evidence: 1.2 已明确「不防伪造」，1.5 的 AC 只承诺「同一浏览器」口径。这不是实现缺陷，是身份强度决定的边界；要真正防囤锁必须引入登录或服务端会话（1.2 已作为备选否决）。1.4b 补了「同一浏览器多标签页共享一个 `clientId`」（`storage` 事件收敛），消除了「两标签页各算一个 holder、名额翻倍」，但**清 localStorage 仍会得到新身份**。演示与答辩时按「同一浏览器、不防清库」表述，不要声称「防黄牛」。
+
+## Deferred from: 2.1 由持锁座位下单（2026-12-11）
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-1-create-order-from-lock.md`（Design Notes「`mine` 的跨域遗留」）
+  status: open（裁定为 2.2 在**路由层**合并，不改 `seat/`）
+  summary: 下单接管后座位图的 `mine` 变 false，观众自己那张「待支付的座位」在界面上会显示成「被他人锁定」。
+  evidence: `mine` 的唯一来源是「本人未释放且未到期的锁」（`src/seat/seat-map.service.ts`）。2.1 的接管会在同一事务里置位 `lock.released_at`，于是 `mine` 立刻为 false，而座位仍 `locked`（本故事刻意不改座位状态）。正确语义是「`mine` 也认本人 `pending` 订单」，但 `seat/` 不能反向依赖 `order/`（架构脊柱的域边界：一张表只有一个 owner 模块）。裁定：2.1 不改（无 UI，不产生用户可见问题），2.2 接入支付页时在**路由层**把两域结果合并 —— `seat-map.routes` 调 order 域的只读查询取「本人 pending 订单的座位集合」，再回填 DTO，`seat-map.service` 保持只认锁。若 2.2 忘了做，表现是「刷新后自己的待支付座位显示为他人锁定、且点不动」。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-1-create-order-from-lock.md`（下单事务的 `FOR UPDATE`）
+  status: open
+  summary: 下单事务第 2 步的 `SELECT ... FROM "seat" WHERE id = ? FOR UPDATE` 被外部行锁挡住时，不受 Prisma 事务 `timeout` 中断 —— 请求可能远超「maxWait 3s + timeout 5s」的预算才返回。
+  evidence: 与 1.3 第 4 轮评审登记的「请求路径上被行锁阻塞的语句同样不受 Prisma 事务 `timeout` 中断」是同一机制（当时实测：`timeout: 500` 时被行锁阻塞的语句在 2527ms 才返回，P2028 要到下一条语句才抛）。`createOrderFromLock` 的事务预算取 `maxWait 3s + timeout 5s`，但那只是「Prisma 不再发新语句」的上限，已经发出的 `FOR UPDATE` 会一直等到行锁释放；前端 `REQUEST_TIMEOUT_MS = 10_000` 先到时表现为「页面报超时，事务随后仍提交」，反过来也只会在下游超时，不会在 5s 处被取消。实测方式：另开一条连接执行 `BEGIN; SELECT id FROM "seat" WHERE id = <seatId> FOR UPDATE;` 并保持 >8s 不提交，同时 `POST /api/shows/:showId/seats/:seatId/orders`（该座位已由本人有效锁占用），记录请求耗时与最终状态码。处置备选与回收事务一致：在事务开头 `SELECT set_config('statement_timeout', '<ms>', true)` 给语句设上限（`src/seat/lock-sweeper.ts` 已有先例），但请求路径的阈值必须容忍正常的并发排队（`tests/concurrency/lock-mutex.test.ts` 有一条让外部事务持座位行 2.5s 的用例），需先定阈值再改。
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-1-create-order-from-lock.md`（Story 2.5 之前的中途放弃路径）
+  status: open（Sprint 2 内由 2.5 消除；单独交付 2.1 时不演示中途放弃支付）
+  summary: 「订单 `pending` + 锁已被接管」的座位在 2.5 落地前没有任何出口：观众不能取消（锁的 `released_at` 已置位、`locked → available` 属 2.4/2.5）、不能重下（409 `ORDER_ALREADY_EXISTS`）、1.3 的扫描器也扫不到（它只认 `released_at IS NULL`），300s 支付窗口过后座位仍停在 `locked`，直到有人手工改库。
+  evidence: 2.1 的接管是「置位 `released_at` + 插 `pending` 订单」，座位刻意保持 `locked`（spec 的 Never：`locked → sold` 属 2.3、`locked → available` 属 2.4/2.5）。三条既有出口因此全部失效：`cancelLock` 的 WHERE 含 `released_at IS NULL`（0 行 → 409）；下单的判定链在账本 0 行后先补读到本人 `pending` 订单（409 带摘要）；`sweepExpiredLocks` 的查询条件是 `released_at IS NULL AND expires_at <= now`，接管后这条锁永久退出待回收集合，订单侧又还没有关单扫描（2.5）。这是**按设计的分阶段缺口**，不是缺陷：2.5 的关单扫描落地后，`pending` 订单到期 → 座位回 `available`，出口即恢复。在 2.5 之前演示时不要演示「下单后放弃支付」，观众会看到一个永远锁死、点不动的座位；要演示自救只能改库（把该订单置 `closed`、座位置 `available`）。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-1-create-order-from-lock.md`（订单表的索引形状）
+  status: open（2.6 落地时按实际 WHERE 建）
+  summary: `order` 表没有 `show_id` 单列索引，也没有支撑按 `created_at` 排序的索引 —— 2.6 的分页查询与测试/运维按场次清理会退化成顺序扫描。
+  evidence: 迁移 `20261211190000_add_order` 只建了三类索引：`order_seat_active_idx`（`(seat_id, show_id)` 偏唯一）、`order_holder_id_status_idx`、`order_status_expires_at_idx`。`order` 与 `lock` 同口径**不建外键**，所以删场次不会级联删订单，`tests/order-create.test.ts` 的 `afterAll` 与将来 2.6 的分页都只能 `WHERE show_id = ?`；现有三条索引都不以 `show_id` 打头，这个条件只能走顺序扫描（单影院演示量级无感，数据一多就退化）。2.6 若按「我的订单」倒序分页，`(holder_id, status)` 能定位到人但排序还要额外 sort，`created_at` 上也没有任何索引支撑。处置：**2.6 按实际 WHERE 与 ORDER BY 建**（预期 `(show_id, created_at)` 与/或 `(holder_id, created_at)`，仍走新建迁移 + 手写偏索引的既有风格），2.1 不提前建 —— 索引形状应由查询形状决定，提前猜测只会留下无人命中的索引，还要吃写入成本。

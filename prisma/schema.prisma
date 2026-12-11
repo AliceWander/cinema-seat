@@ -23,6 +23,10 @@ model Show {
   title     String
   screen    String
   startsAt  DateTime @map("starts_at")
+  /// 单场统一票价（整数分，NFR-5）。Story 2.1 的订单金额**只**取这里，不接受请求体报价。
+  /// 迁移默认 4500 = 45.00 元（迁移里 `NOT NULL DEFAULT 4500`，seed 显式填值）。
+  /// 将来要分区定价就加 `Seat.priceCents` 并让订单优先取座位价、回落到本列，不推翻订单形状。
+  priceCents Int     @default(4500) @map("price_cents")
   createdAt DateTime @default(now()) @map("created_at")
 
   seats Seat[]
@@ -69,4 +73,41 @@ model Lock {
 
   @@index([seatId, releasedAt])
   @@map("lock")
+}
+
+/// 订单状态（AGENTS.md：全小写枚举字符串）。`closed` 是终态，从 `pending` 只进不退。
+enum OrderStatus {
+  pending
+  paid
+  closed
+}
+
+/// 订单（Epic 2）。表名 `order` 是 SQL 保留字，迁移与任何裸 SQL 里引用都必须带双引号。
+///
+/// 与 `lock` 同口径：**不建外键、不设反向关系** —— 订单是账本，座位状态的唯一真相仍是
+/// `seat.status`（ADR-3），账本对座位没有级联删除语义。所以删场次不会级联删订单，
+/// 需要按 `show_id` 自行清理（与 `lock` 相同）。
+///
+/// 「一个座位至多一条活着的订单」由迁移里的偏唯一索引
+/// `UNIQUE (seat_id, show_id) WHERE status <> 'closed'` 物理保证（ADR-4）。
+/// Prisma schema 无法表达偏索引，故这里只声明普通索引；`prisma db push` 会按 schema
+/// 重建索引把它丢掉，改动本表时必须手工把它带进新迁移（同 `lock` 的三条偏索引）。
+/// 另外两条索引就是下面两个 `@@index`：`(holder_id, status)` 供「本人是否有该座位的 pending 订单」
+/// 的补读，`(status, expires_at)` 供 Story 2.5 的关单扫描。
+model Order {
+  id          Int         @id @default(autoincrement())
+  showId      Int         @map("show_id")
+  seatId      Int         @map("seat_id")
+  /// 下单人身份：与 `lock.holder_id` 同源（前端 localStorage 的 clientId，不防伪造）。
+  holderId    String      @map("holder_id")
+  status      OrderStatus @default(pending)
+  /// 金额：全程整数分（NFR-5），下单时从 `show.price_cents` 取值后**定格**，不随场次改价而变。
+  amountCents Int         @map("amount_cents")
+  /// 支付窗口截止（ADR-2：接管时刻 + `config.orderPaymentWindowSeconds`，应用进程时钟）。
+  expiresAt   DateTime    @map("expires_at")
+  createdAt   DateTime    @default(now()) @map("created_at")
+
+  @@index([holderId, status])
+  @@index([status, expiresAt])
+  @@map("order")
 }

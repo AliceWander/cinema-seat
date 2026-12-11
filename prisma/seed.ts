@@ -9,6 +9,9 @@ const SEED_SHOW = {
   // 必须用远期固定值：Story 3.2 的 AC 是「未开场才允许释放座位」，若种子日期被时间追上，
   // 到 M3 时所有种子场次都已开场，断言会反转（旧值 2026-12-11 即当天）。
   startsAt: new Date('2027-06-01T11:30:00.000Z'),
+  // 单场统一票价（整数分，NFR-5）：4500 = 45.00 元。Story 2.1 起订单金额只取这一列，
+  // 故这里**显式**写值而不是靠迁移的 DEFAULT（DEFAULT 只兜存量行）。
+  priceCents: 4500,
 };
 
 const ROW_LABELS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'] as const;
@@ -50,12 +53,14 @@ async function main(): Promise<void> {
       title: SEED_SHOW.title,
       screen: SEED_SHOW.screen,
       startsAt: SEED_SHOW.startsAt,
+      priceCents: SEED_SHOW.priceCents,
     },
     create: {
       id: 1,
       title: SEED_SHOW.title,
       screen: SEED_SHOW.screen,
       startsAt: SEED_SHOW.startsAt,
+      priceCents: SEED_SHOW.priceCents,
     },
   });
 

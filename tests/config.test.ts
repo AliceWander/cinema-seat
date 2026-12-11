@@ -46,6 +46,12 @@ describe('config', () => {
     expect(config.maxLocksPerHolder).toBe(4);
   });
 
+  it('订单支付窗口钉死在 ADR-2 的 300 秒', () => {
+    // 支付窗口是 ADR-2 定死的数值，测试用字面量而不是 config 自比，否则常量改错时断言恒真。
+    // order-create 的用例拿它当上界断言 expiresAt，这里漂移会让那条断言一起放宽。
+    expect(config.orderPaymentWindowSeconds).toBe(300);
+  });
+
   it('失败/跳过的重试退避：首次一个扫描周期，逐次翻倍，封顶 30 秒', () => {
     // 退避时长决定坏行多久后重新入队；lock-timeout 用例按「失败后 1s、再失败 2s、再失败 4s」
     // 的时序推进注入时钟来验证递增，这里漂移会让那条用例的时序全部错位。

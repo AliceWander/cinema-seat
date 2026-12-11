@@ -21,7 +21,7 @@
 | 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
 | 方案 · 项目上下文 | ✅ 完成 | `AGENTS.md`：12 条实现规则（交付前改名为 `project-context.md`） |
 | 方案 · 冲刺规划 | ✅ 完成 | `sprint-status.yaml`：14 条故事全部 `backlog`（过程证据起点） |
-| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收、1.4 主动取消 + 1.4b 界面接入、1.5 持锁上限（12 文件 / 161 项测试全绿，含 N=100 并发、8 并发限购、P95、1s 回收周期与进程关停顺序） |
+| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收、1.4 主动取消 + 1.4b 界面接入、1.5 持锁上限、2.1 由持锁座位下单（13 文件 / 179 项测试全绿，含 N=100 并发、8 并发限购、P95、1s 回收周期、接管后不被回收、同座并发两单、进程关停顺序） |
 | 实验 A · 规划深度对照 | ✅ 完成 | X = Story 1.3（完整规划），Y = Story 1.4（仅口述需求，封存于 `experiment/baseline-Y`）；记录见 `_bmad-output/experiments/experiment-A/`。实验结束后 Y 的实现原样合入 main（`3be13ea`） |
 | 复盘与交付 | 🟡 进行中 | `retrospective.md`：度量表 + 实验 A 结论（难度相当性实测不成立） |
 
@@ -83,11 +83,22 @@ npm run dev
   - 成功 200，座位立即回到 `available`，他人可以马上再锁；已到期但尚未被扫描器回收的本人锁同样可以取消
   - 解他人的锁 403（`NOT_LOCK_HOLDER`）；没有本人有效锁可取消 409（`SEAT_NOT_AVAILABLE`，重复取消也是 409，不做幂等）；死锁 / 事务超时等并发冲突同为 409，但错误码是 `CONCURRENT_CONFLICT`（可重试，与「没得取消」区分）
   - 界面入口（Story 1.4b）：自己锁的座位在座位图上显示为实线 + 底部蓝色角标，`title` / `aria-label` 为「点此释放」；点一下即发 DELETE，成功后座位立刻回到可选，他人下一拍轮询（约 1s）即可锁座。座位图摘要显示「你已锁 N 把」。
-- 独立启动：`npm run dev:api` / `npm run dev:web`；测试 `npm test`（需库可达，缺失表时自动补迁移）；类型检查 `npm run typecheck`
+- 下单接口（Story 2.1，FR-6）：`POST /api/shows/:showId/seats/:seatId/orders`，与锁座同一个头 `X-Client-Id`，400 的三种前置（showId / seatId 非整数、缺或非法 `X-Client-Id`）同序同口径、都不触达数据库
+  - 成功 201 `{ order: { id, showId, seatId, status, amountCents, expiresAt } }`：订单为 `pending`，`expiresAt` = 接管时刻 + 300s（`config.orderPaymentWindowSeconds`）；**同一事务内**该锁的 `released_at` 已置位 —— 计时权从「锁 TTL 120s」移交给「订单支付窗口 300s」，回收扫描器此后扫不到这条锁，座位仍是 `locked`（`locked → sold` 属 2.3，`locked → available` 属 2.4/2.5）
+  - 金额只取 `show.price_cents`（单场统一票价，整数分，默认 4500 = 45.00 元；seed 显式写值），**不接受请求体报价**，下单后定格、不随场次改价而变
+  - 400（`NO_ACTIVE_LOCK`）：该座位没有本人未释放的有效锁 —— 从没锁过、已取消、锁在别人名下都走这一条（不回显他人身份）
+  - 409（`LOCK_EXPIRED`）：本人的锁已过期、扫描器还没回收
+  - 409（`SEAT_NOT_LOCKED`）：账本接管成功、但座位当前不是 `locked` —— 只可能是脏数据（座位被外部改回 `available` / 已售，锁却还挂着本人）；此时整笔回滚，`released_at` 一并撤销，避免产出「座位可选 + 订单待支付」的超卖半态。正常的「已取消」不落在这里（那条是 400）
+  - 409（`ORDER_ALREADY_EXISTS`）：本人已为该座位下过单，**不产生第二张订单**；错误体额外带顶层订单摘要 `{ error, order: { id, status, expiresAt } }`（受控扩展，其余错误体仍是纯 `{ error }`），刷新页面后前端可据此跳回支付页
+  - 同座并发两单：恰 1 个 201、1 个 409（第二个在座位行锁上排队，提交后账本 0 行、补读到第一张订单）；死锁 / 事务超时等并发冲突同为 409，错误码 `CONCURRENT_CONFLICT`（可重试）
+  - 未做（不在 2.1 范围）：支付页 UI 与前端入口（2.2/2.3）、出票（2.3）、订单查询（2.6）、关单扫描（2.5）
+- 独立启动：`npm run dev:api` / `npm run dev:web`；测试 `npm test`（需库可达，缺失表或未应用迁移时自动补迁移）；类型检查 `npm run typecheck`
 
 `DATABASE_URL` 没有默认值：缺失或空白时，服务与测试都在导入阶段直接失败，并提示执行 `cp .env.example .env`（`.env` 不入库）。唯一宽容的点是 `prisma generate` —— `postinstall` 早于 `cp .env`，而生成不需要真库；`migrate` / `db seed` 仍会自己要求真实连接串（这条不对称是有意的，见 `prisma.config.ts`）。数据库不可达时接口直接失败，不使用 mock/SQLite 顶替。
 
-当前故事（1.1–1.5 + 1.4b）已能点选可选座位锁座：成功后座位立即置灰、409 `SEAT_NOT_AVAILABLE` 显示「已被选择」、409 `LOCK_LIMIT_EXCEEDED` 显示「你已锁定 4 个座位」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。同一 `clientId` 同时最多 4 把有效锁（FR-5，`config.maxLocksPerHolder`）；名额只按「未取消且未到期」计数，且由事务级 advisory 锁按 holder 串行化，并发下不会超发。锁 TTL=120s，到期后由进程内 1s 周期扫描器自动回收（`src/seat/lock-sweeper.ts`，ADR-2）：座位回到 `available`、账本置 `released_at`；座位已售或本就空闲时只清账本、不改座位状态。
+当前故事（1.1–1.5 + 1.4b + 2.1）已能点选可选座位锁座：成功后座位立即置灰、409 `SEAT_NOT_AVAILABLE` 显示「已被选择」、409 `LOCK_LIMIT_EXCEEDED` 显示「你已锁定 4 个座位」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。同一 `clientId` 同时最多 4 把有效锁（FR-5，`config.maxLocksPerHolder`）；名额只按「未取消且未到期」计数，且由事务级 advisory 锁按 holder 串行化，并发下不会超发。锁 TTL=120s，到期后由进程内 1s 周期扫描器自动回收（`src/seat/lock-sweeper.ts`，ADR-2）：座位回到 `available`、账本置 `released_at`；座位已售或本就空闲时只清账本、不改座位状态。
+
+**下单（2.1）**：`POST /api/shows/:showId/seats/:seatId/orders` 把「我锁住的座位」变成 300s 的 `pending` 订单。接管是**原子**的：同一事务里座位 `FOR UPDATE` 校验 → 账本条件更新置 `released_at` → 插订单，任一步失败整笔回滚（不会留下「锁已接管、订单不存在」）。接管后座位仍 `locked`、计时权交给订单支付窗口，1.3 的扫描器不再回收这条锁 —— 这就是 ADR-2 说的「锁 TTL 让位于订单支付窗口」，此前 1.x 里「锁到期即被回收、锁住的座位永远变不成订单」的断点由此接上。本故事没有前端入口（支付页属 2.2），只能 curl 调用。
 
 **取消入口（1.4b）**：自己锁的座位可直接点开（实线 + 蓝色角标），释放后座位立刻可选，不必等到期 —— 这是达到 4 把上限后除「等」之外的第二条出路。服务端按 `X-Client-Id` 算 `mine`，判定条件与限购的「有效锁」完全一致（未释放 **且** 未到期），所以「到期但扫描器还没回收」的锁不会显示为可释放。
 
@@ -158,15 +169,15 @@ cinema-seat/
 │   │   └── deferred-work.md         ✅ 已确认但不在当前故事范围内的事项
 │   └── experiments/experiment-A/    ✅ 实验 A：protocol.md（实验前写定）+ record.md（实测与结论）+ claims-Y.md
 ├── prisma/
-│   ├── schema.prisma        ✅ Show / Seat / Lock + SeatStatus 枚举、索引（偏唯一索引在迁移 SQL）
-│   ├── seed.ts              ✅ 确定性种子：1 场次 · 8×12=96 座（80/10/6）
-│   └── migrations/          ✅ 迁移 SQL（偏唯一索引 `UNIQUE (seat_id, show_id) WHERE released_at IS NULL` + 到期扫描偏索引 `(expires_at) WHERE released_at IS NULL` + 按人计数偏索引 `(holder_id) WHERE released_at IS NULL`）
+│   ├── schema.prisma        ✅ Show（含 `priceCents`）/ Seat / Lock / Order + SeatStatus / OrderStatus 枚举、索引（三条偏索引在迁移 SQL）
+│   ├── seed.ts              ✅ 确定性种子：1 场次（票价 4500 分）· 8×12=96 座（80/10/6）
+│   └── migrations/          ✅ 迁移 SQL（偏唯一索引 `UNIQUE (seat_id, show_id) WHERE released_at IS NULL` + 到期扫描偏索引 `(expires_at) WHERE released_at IS NULL` + 按人计数偏索引 `(holder_id) WHERE released_at IS NULL` + 订单偏唯一索引 `UNIQUE (seat_id, show_id) WHERE status <> 'closed'`）
 ├── src/                     ✅ 应用源码（模块化单体）
 │   ├── app.ts               # Express 装配：/health、座位域路由、404 与错误中间件
 │   ├── server.ts            # 启动与优雅关闭（先停回收扫描器，再关连接）
 │   ├── seat/                # 座位域：seat-map.*、lock.*、lock-sweeper.ts（1s 到期回收）、seat-state.ts（状态机唯一入口）、seat-release.ts（释放共用的一步）、params.ts
-│   ├── shared/              # 跨域共享：config.ts、db.ts、errors.ts、identity.ts
-│   ├── order/               ⬜ Epic 2：下单、出票、支付回调
+│   ├── order/               # ✅ 订单域：order.service.ts（由持锁座位下单 / 原子接管）、order.routes.ts（Epic 2 余下：出票、支付回调、关单）
+│   ├── shared/              # 跨域共享：config.ts、db.ts、errors.ts、identity.ts、conflicts.ts（可重试冲突识别）
 │   ├── ops/                 ⬜ Epic 3：监控、强制回收/作废、对账
 │   └── generated/           # prisma generate 产物（已 gitignore，不入库）
 ├── web/                     ✅ 前端 SPA（Vite + React 19）
@@ -181,6 +192,7 @@ cinema-seat/
 │   ├── lock.test.ts         ✅ 锁座 I/O 矩阵 + 非法跃迁 + 偏索引兜底 + P95
 │   ├── cancel-lock.test.ts  ✅ 取消锁 I/O 矩阵 + 归属 403/409 判定顺序 + 取消与锁座并发交错（Story 1.4）
 │   ├── lock-limit.test.ts   ✅ 持锁上限 I/O 矩阵（4 把成功 / 第 5 个 409 / 8 并发恰 4 成功）+ 按人计数偏索引形状（Story 1.5）
+│   ├── order-create.test.ts ✅ 下单 I/O 矩阵（由持锁座位下单 / 无锁 400 / 过期 409 / 重复 409+摘要 / 脏数据 / 404）+ 接管后不被回收 + 同座并发恰 1 单 + 金额取 show + 订单偏索引形状（Story 2.1）
 │   ├── concurrency/lock-mutex.test.ts ✅ N=100 并发抢同座（NFR-1）
 │   ├── concurrency/lock-timeout.test.ts ✅ 到期回收 I/O 矩阵 + 1s 周期时效 + 重入保护（NFR-2）
 │   ├── seat-map.dom.test.tsx ✅ 三态 class 互斥与 CSS 契约（jsdom）
@@ -192,4 +204,4 @@ cinema-seat/
 └── docs/                    ⬜ 待建：ai-sessions/ 存放各工作流会话记录
 ```
 
-`src/order`、`src/ops` 与 `tests/e2e` 仍为待建（Epic 2 / Epic 3），目录命名以架构脊柱的 Structural Seed 为准。
+`src/ops` 与 `tests/e2e` 仍为待建（Epic 3），目录命名以架构脊柱的 Structural Seed 为准；`src/order` 自 Story 2.1 起已建（当前只有「由持锁座位下单」一条写路径）。

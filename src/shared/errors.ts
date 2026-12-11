@@ -15,11 +15,48 @@ export const ErrorCodes = {
    * 「这次没做成，但状态多半没变」——前端据此措辞，才不会把「稍后重试」说成「这把锁已不在」。
    */
   CONCURRENT_CONFLICT: 'CONCURRENT_CONFLICT',
+  /**
+   * 下单（Story 2.1）：账本上没有「本人未释放的有效锁」（400）。
+   * 覆盖四种输入：从没锁过、已取消、锁在别人名下、以及本人锁已释放但座位仍是 `locked` 的残留态。
+   * 400 而不是 409 —— 这不是「状态冲突、稍后重试就好」，而是「你手上没有可用来下单的那把锁」，
+   * 调用方要做的动作是回去重新锁座。刻意不回显 holder_id：谁锁的不还给调用方。
+   * 判定只由账本条件更新的影响行数给出（座位状态校验在接管成功之后），所以「已取消」不会被
+   * `SEAT_NOT_LOCKED` 抢走 —— FR-6 的「无有效锁 → 400」优先。
+   */
+  NO_ACTIVE_LOCK: 'NO_ACTIVE_LOCK',
+  /**
+   * 下单（Story 2.1）：本人这把锁已过期、回收扫描器还没扫到（409）。
+   * 与 NO_ACTIVE_LOCK 分开：锁确实是他自己的，只是时间到了 —— 前端可以照实说「已超时」，
+   * 而不是让观众以为自己从没锁过。同样是「回去重新选座」，但不用怀疑点错了座位。
+   */
+  LOCK_EXPIRED: 'LOCK_EXPIRED',
+  /**
+   * 下单（Story 2.1）：账本接管成功、但座位当前不是 `locked`（409）。
+   * 只在「本人确实持有有效锁」时出现（接管判据先过），所以这是脏数据：座位被外部改回
+   * available / sold，锁却还挂着。这种情况**必须拒绝**：只更新账本就下单会产出
+   * 「座位可选 + 订单待支付」，别人立刻能锁走 → 超卖（ADR-3 的「`FOR UPDATE` 后校验拒绝」）。
+   * 抛错时整笔回滚，接管的 `released_at` 一并撤销。
+   * 正常的「已取消」不落在这里 —— 那种态账本 0 行，落在 NO_ACTIVE_LOCK。
+   */
+  SEAT_NOT_LOCKED: 'SEAT_NOT_LOCKED',
+  /**
+   * 下单（Story 2.1）：本人已为该座位下过单（409）。
+   * 错误体额外带 `order: { id, status, expiresAt }`（见 `AppError.details`）——
+   * Story 2.6 的订单查询接口还没做，刷新页面后前端只能靠这份摘要跳回支付页。
+   * 物理兜底（P2002）触发时也映射成本码，但**不带**摘要：那一刻没有可复用的本人订单可断言。
+   */
+  ORDER_ALREADY_EXISTS: 'ORDER_ALREADY_EXISTS',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
 
 export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
+
+/**
+ * 错误体顶层的额外字段（受控扩展）：只在 `AppError.details` 显式传入时出现，
+ * 其余错误体形状仍是纯 `{ error }`。目前唯一的用处是 `ORDER_ALREADY_EXISTS` 的 `order` 摘要。
+ */
+export type ErrorDetails = Record<string, unknown>;
 
 export interface ErrorBody {
   error: {
@@ -28,16 +65,27 @@ export interface ErrorBody {
   };
 }
 
-/** 业务错误的唯一载体：code 是稳定契约，message 面向人；cause 保留被包装的原始异常（不发给客户端）。 */
+/**
+ * 业务错误的唯一载体：code 是稳定契约，message 面向人；cause 保留被包装的原始异常（不发给客户端）；
+ * details 是**要随错误体一起返回**的额外顶层字段（会序列化给客户端，别往里放内部细节）。
+ */
 export class AppError extends Error {
   readonly code: ErrorCode;
   readonly status: number;
+  readonly details: ErrorDetails | undefined;
 
-  constructor(code: ErrorCode, status: number, message: string, cause?: unknown) {
+  constructor(
+    code: ErrorCode,
+    status: number,
+    message: string,
+    cause?: unknown,
+    details?: ErrorDetails,
+  ) {
     super(message, cause === undefined ? undefined : { cause });
     this.name = 'AppError';
     this.code = code;
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -121,12 +169,101 @@ export function concurrentConflict(cause?: unknown): AppError {
   );
 }
 
+/**
+ * 下单：账本上没有「本人未释放的有效锁」（400）。
+ * 四种输入（从没锁过 / 已取消 / 锁在别人名下 / 锁已释放但座位仍 locked 的残留态）对外是同一个码：
+ * 调用方要做的动作完全一样（重新锁定），而「锁在别人名下」也不能通过这个接口被探测出来。
+ */
+export function noActiveLock(seatId: number): AppError {
+  return new AppError(
+    ErrorCodes.NO_ACTIVE_LOCK,
+    400,
+    `座位 ${seatId} 没有你名下的有效锁，请重新选座并锁定后再下单`,
+  );
+}
+
+/**
+ * 下单：本人这把锁已过期（409）。
+ * 文案必须说「已超时」而不是「没有锁」—— 观众看到的是自己刚点过的座位，
+ * 说成「没有锁」会让人以为自己点错了。
+ */
+export function lockExpired(seatId: number): AppError {
+  return new AppError(
+    ErrorCodes.LOCK_EXPIRED,
+    409,
+    `座位 ${seatId} 的锁定已超时，请重新选座并锁定后再下单`,
+  );
+}
+
+/**
+ * 下单：座位当前不是 `locked`（409）。
+ * `failedStatus` 只用于拼文案，不参与判定 —— 判定永远是「`FOR UPDATE` 读到的是什么」（ADR-3）。
+ */
+export function seatNotLocked(failedStatus: 'available' | 'locked' | 'sold'): AppError {
+  // 与 `seatNotAvailable` 同一写法：只有 sold 需要单独措辞，其余（available / 理论上的 locked）
+  // 都归到「当前没被锁」，前端不必自己猜失败原因。
+  const reason = failedStatus === 'sold' ? '该座位已售出，无法下单' : '该座位当前未被锁定，无法下单';
+  return new AppError(ErrorCodes.SEAT_NOT_LOCKED, 409, reason);
+}
+
+/** `ORDER_ALREADY_EXISTS` 带出的订单摘要：只够前端跳回支付页，不含金额等业务字段。 */
+export interface OrderSummary {
+  id: number;
+  status: 'pending' | 'paid' | 'closed';
+  expiresAt: string;
+}
+
+/**
+ * 下单：本人已为该座位下过单（409）。
+ *
+ * 带摘要时错误体是 `{ error, order: { id, status, expiresAt } }`（受控扩展，见 `AppError.details`）：
+ * 2.6 的订单查询接口还没做，刷新页面后前端只能靠它把观众带回支付页，否则一刷新就永久卡住。
+ * 不带摘要的调用只出现在物理兜底（P2002）上：那一刻「本人账本 0 行」意味着没有可复用的本人订单，
+ * 硬塞一份别人的订单摘要反而会误导前端。
+ */
+export function orderAlreadyExists(order?: {
+  id: number;
+  status: OrderSummary['status'];
+  expiresAt: Date;
+}): AppError {
+  if (order === undefined) {
+    return new AppError(
+      ErrorCodes.ORDER_ALREADY_EXISTS,
+      409,
+      '该座位已有订单，无法重复下单，请重新选座',
+    );
+  }
+
+  return new AppError(
+    ErrorCodes.ORDER_ALREADY_EXISTS,
+    409,
+    `该座位你已下单（订单 ${order.id}），请继续完成支付`,
+    undefined,
+    {
+      order: {
+        id: order.id,
+        status: order.status,
+        // 与其它 DTO 同口径：对外一律 ISO 字符串，不把 Date 交给 JSON.stringify 的默认格式。
+        expiresAt: order.expiresAt.toISOString(),
+      } satisfies OrderSummary,
+    },
+  );
+}
+
 export function internalError(): AppError {
   return new AppError(ErrorCodes.INTERNAL_ERROR, 500, '服务器内部错误');
 }
 
-export function toErrorBody(code: ErrorCode, message: string): ErrorBody {
-  return { error: { code, message } };
+/**
+ * 错误体的唯一拼装点。`details` 显式传入时被展开到**顶层**（`{ error, order }`），
+ * 不嵌套在 `error` 里 —— 前端 `readError` 读顶层 `order` 即可，既有错误的处理路径不受影响。
+ */
+export function toErrorBody(
+  code: ErrorCode,
+  message: string,
+  details?: ErrorDetails,
+): ErrorBody {
+  return { error: { code, message }, ...details };
 }
 
 /** 4xx 语义的普通 Error（如 express.json() 的解析错误带 status: 400）。 */
@@ -139,7 +276,12 @@ function clientErrorStatus(error: unknown): number | null {
 /** 任意异常 → { status, body }。非 AppError 一律 500，且不把内部细节漏给客户端。 */
 export function serializeError(error: unknown): { status: number; body: ErrorBody } {
   if (error instanceof AppError) {
-    return { status: error.status, body: toErrorBody(error.code, error.message) };
+    // details 只在显式带时展开（目前只有 ORDER_ALREADY_EXISTS 的 `order`）；
+    // 其余错误体仍是纯 `{ error }`，既有前端与契约测试都不受影响。
+    return {
+      status: error.status,
+      body: toErrorBody(error.code, error.message, error.details),
+    };
   }
 
   const clientStatus = clientErrorStatus(error);
