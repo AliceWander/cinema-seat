@@ -322,6 +322,41 @@ describe('sweepExpiredOrders：I/O 矩阵', () => {
     expect(await ticketCount(orderId)).toBe(1);
   });
 
+  it('网关 timeout 不落地（2.2）→ 注入时钟越过窗口 → 一拍内关单并放座（2.5 兜底）', async () => {
+    // 跨故事接缝：两侧各自都有证据（2.2 证 timeout 不写库，2.5 证越窗即关单），
+    // 但「timeout 的单到底会不会被兜底关掉」此前没有任何一条链走过 —— 客户端的
+    // timeout 分支算的是「网关没回话」，能不能收场全押在这条接缝上。
+    const holder = newHolder('gw-timeout-seam');
+    const showId = await newShow();
+    const seatId = await newSeat(showId);
+    const { orderId, expiresAt } = await newPendingOrder(showId, seatId, holder);
+
+    const gateway = await request(app)
+      .post('/api/mock-gateway/pay')
+      .set('X-Client-Id', holder)
+      .send({ orderId, result: 'timeout' });
+    expect(gateway.status, `网关 timeout 失败：${JSON.stringify(gateway.body)}`).toBe(200);
+    // 2.2 的契约：收了请求但没回话 ≠ 失败，原样回读状态，一个字节都不写。
+    expect(gateway.body).toEqual({ order: { status: 'pending' } });
+    expect(await orderStatus(orderId)).toBe('pending');
+    expect(await seatStatus(seatId)).toBe('locked');
+
+    // 2.5 的契约：窗口一过，下一拍就收场 —— 不等回调（timeout 根本没有回调），也不真等 300s。
+    const afterWindow = new Date(expiresAt.getTime() + 1);
+    await sweepExpiredOrders({ now: afterWindow });
+
+    expect(await orderStatus(orderId)).toBe('closed');
+    expect(await seatStatus(seatId)).toBe('available');
+    expect(await closedAt(orderId)).toEqual(afterWindow);
+    expect(await ticketCount(orderId)).toBe(0);
+
+    // 兜底的意义在出口：这个座位必须能再卖一次，否则「timeout」就等于永久损耗库存。
+    const relocked = await request(app)
+      .post(`/api/shows/${showId}/seats/${seatId}/lock`)
+      .set('X-Client-Id', newHolder('gw-timeout-next'));
+    expect(relocked.status, `关单后重新锁座失败：${JSON.stringify(relocked.body)}`).toBe(201);
+  });
+
   it('回调与扫描并发（回调先赢）：关单影响 0 行 → 记 skipped，座位 sold、票 1', async () => {
     const showId = await newShow();
     const seatId = await newSeat(showId);

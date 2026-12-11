@@ -441,8 +441,11 @@ describe('POST /api/mock-gateway/pay —— mock 网关三态', () => {
       expect(response.status, result).toBe(404);
       expect(response.body).toMatchObject({ error: { code: 'ORDER_NOT_FOUND' } });
       // 「不是你的」与「不存在」必须是同一句文案：不能出现订单持有人、座位号等信息。
+      // 座位号这一条**不能**写成子串包含：`String(seatId)` 会被 orderId 自己命中
+      // （orderId=1002 里就有 '2'），座位 id 一多必然假红。改断言「文案里出现的数字恰为 orderId」——
+      // 精确到「只有这一个数字」，比子串更强，且不受 id 大小影响。
       expect(JSON.stringify(response.body)).not.toContain(owner);
-      expect(JSON.stringify(response.body)).not.toContain(String(seatId));
+      expect(JSON.stringify(response.body).match(/\d+/g), result).toEqual([String(orderId)]);
     }
 
     // 别人的订单毫发无损。

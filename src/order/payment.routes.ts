@@ -1,20 +1,19 @@
 import { Router } from 'express';
 import { requireClientId } from '../shared/identity';
 import { invalidArgument } from '../shared/errors';
+import { isInt4Id } from '../shared/ids';
 import { chargeMockGateway, type MockGatewayResult } from './payment.gateway';
 import { settlePayment, type PaymentResult } from './payment.service';
 
 const paymentRouter = Router();
 
-/** PostgreSQL int4 上限：超出即不存在，无需触达 DB。与 `src/seat/params.ts` 同口径。 */
-const MAX_INT4 = 2_147_483_647;
-
 /**
  * 请求体里的 `orderId`：必须是 JSON 正整数。字符串、小数、0、负数、超 int4 一律 400。
  * 不做 `Number(...)` 宽容转换 —— 回调是网关投递的机器请求，宽容只会把「传错字段类型」变成一次真实结算。
+ * 范围判定与路径参数共用 `src/shared/ids.ts`：上限只有一个出处，两个入口不会各漂一边。
  */
 function parseOrderId(raw: unknown): number {
-  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0 || raw > MAX_INT4) {
+  if (!isInt4Id(raw)) {
     throw invalidArgument(`orderId 必须为正整数，收到：${JSON.stringify(raw) ?? '(空)'}`);
   }
   return raw;
