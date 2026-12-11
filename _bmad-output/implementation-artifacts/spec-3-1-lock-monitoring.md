@@ -2,7 +2,7 @@
 title: 'Story 3.1 锁座实时监控（持锁列表 + /health 聚合健康）'
 type: 'feature'
 created: '2026-12-12'
-status: 'approved'
+status: 'ready-for-dev'
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: '8644da4'
