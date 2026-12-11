@@ -31,6 +31,7 @@ context:
 - 一致即零误报：健康数据（正常锁 / 订单接管 / 已出票）上四条规则全为零，这是核心判据。
 - 明细与计数分离：`counts` 恒为全量真值，`mismatches` 可截断（默认 200）并带 `truncated`。
 - 报告按 `type`、`showId`、`seatId` 升序，同一 `(type, showId, seatId)` 只出现一次。
+- 检出不一致**不改 HTTP 状态**：仍 200 + `status='mismatch'`（报告是数据，不是故障）；403 只用于身份，5xx 只用于读取出错。
 - 权限沿用 3.1：`X-Operator-Token` 全等比对，缺失与错值同文案 403 `OPERATOR_UNAUTHORIZED`；响应 `Cache-Control: no-store`。
 - 域边界不变：`src/ops/` 不 import `src/shared/db`，只经各域导出的只读查询函数、由 `src/app.ts` 注入。
 
@@ -39,6 +40,7 @@ context:
 - 不对不一致做自动修复（改座位状态、补票、删锁一律不做）——只报告，处置属 3.2。
 - 不加审计表、不改 `prisma/schema.prisma`、不新增迁移、不新增错误码。
 - 不把对账并进 1s 扫描器，也不复用它的周期（ADR-5 的两套独立任务）。
+- 不纳入「`pending` 订单已过 `expires_at` 仍 `pending`」（关单漏跑）：那是 2.5 `order-sweeper` 的账，`/health` 已监控其 `running`；纳入需容差，关单慢一拍就误报。
 - 不在 `src/seat/` / `src/order/` 出现任何 ops 的 import（含 `import type` 反向）。
 
 ## I/O & Edge-Case Matrix
@@ -53,12 +55,6 @@ context:
 | 读取查询抛错 | DB 故障 | 500 `INTERNAL_ERROR`，绝不伪装成「一致」 | errorHandler |
 
 </frozen-after-approval>
-
-## Open Questions
-
-1. **不一致时的 HTTP 状态** — options: A) **200** + `status:'mismatch'`（推荐：对账本身成功、报告是数据，脚本用 `jq -e '.status=="consistent"'` 判）；B) 409（curl 直接非零，管道里分不清「对账失败」与「报不一致」）；C) 503（与 `/health` degraded 同款，但污染探针语义）。
-2. **是否实现「定时对账（默认关闭）」** — options: A) **不实现**，只有端点（推荐：ADR-5 明文；开关无消费者）；B) `RECONCILE_INTERVAL_MS` 未设即关闭（多一条 env + `server.ts` 启停接线 + 两条启停测试）。
-3. **`pending` 订单已过 `expires_at` 仍 `pending` 是否纳入** — options: A) **不纳入**（推荐：属订单域关单账，2.5 的 `order-sweeper` 职责、`/health` 已监控其 `running`；纳入需容差，否则关单慢 1s 就误报）；B) 纳入为第五类（更全，但零误报靠容差参数，且与 ADR-5「两套任务不共用周期」擦边）。
 
 ## Code Map
 
@@ -102,6 +98,13 @@ context:
 （暂无）
 
 ## Review Triage Log
+
+## 决策记录（2026-12-12 人方裁定，四处全按推荐）
+
+- **不一致时的 HTTP 状态 = 200 + `status:'mismatch'`**。否决 409：管道里分不清「对账接口报错」与「报出不一致」；否决 503：会污染 `/health` 的探针语义。
+- **不做定时对账、不加 `RECONCILE_INTERVAL_MS`**。ADR-5 明文对账走手动端点；开关没有消费者，多一条 env 与一条关停路径只增加不确定面。
+- **不纳入「`pending` 已过 `expires_at` 仍 `pending`」**。属订单域关单账（2.5 的 `order-sweeper`），`/health` 已监控其 `running`；纳入必须带容差，反而给「零误报」引入参数。
+- **篇幅保留整份**（1843 tokens，超 1600 建议上限）。四条规则、双扫去抖动与 3.2 耦合都需要在同一处读全；拆分会让实现侧跨文件拼语义。
 
 ## Design Notes
 
