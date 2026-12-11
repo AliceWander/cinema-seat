@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-10-2026 22:25
-last_updated: 12-11-2026 22:05
+last_updated: 12-11-2026 23:10
 project: cinema-seat
 project_key: cinemaseat
 tracking_system: file-system
@@ -51,11 +51,11 @@ development_status:
 
   epic-2: in-progress
   2-1-create-order-from-lock: done
-  2-2-mock-payment-gateway: review
+  2-2-mock-payment-gateway: done   # 两轮代码评审已收（台账在 spec-2-2 的 Review Triage Log），缺陷全部处置或登记
   2-2b-payment-ui: backlog       # 2.2 拆出的前端接入（支付页 + mine 跨域合并），spec 待写
   2-3-payment-success-ticketing: done   # 由 2.2 一并交付（ticket 表 + success 三步同事务），人类裁定见 D-053
   2-4-payment-fail-release: done        # 由 2.2 一并交付（fail 两步 + 统一回调入口），人类裁定见 D-053
-  2-5-order-timeout-close: review   # order-sweeper + server 接线 + tests/concurrency/order-timeout.test.ts（24 例）
+  2-5-order-timeout-close: done     # order-sweeper + server 接线 + tests/concurrency/order-timeout.test.ts（29 例）+ closed_at 落库
   2-6-order-ticket-query: backlog
   epic-2-retrospective: optional
 

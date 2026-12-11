@@ -486,7 +486,7 @@
   - **`paidAt` 的依据不存在**：① FR-13 原文只要求「作废必生成退款记录；不存在『票已作废、无退款记录』」，**没有「退款窗口」这个概念** —— 智能体的理由 ② 是虚构的约束。② FR-14 原文是「持续比对『座位状态』与『订单/票』，不一致时告警」，它比的是**状态一致性，不比时间** —— 理由 ① 不成立。③ 更关键：补 `paidAt` 要改 2.2 已交付的回调事务，而 3.2 的退款记录表大概率自带 `created_at`，届时 `order.paid_at` 可能根本不需要 —— **现在补等于赌 3.2 的形状，赌错就是白改**。判据应当是「哪个故事需要这个事实」，而不是「表上还缺什么列」。
   - 因此 `paidAt` **不写进 `deferred-work.md`**：它不是技术债（没有已承诺却被欠下的东西），而是 3.2 的设计开放项，落点写在 `epics.md` 的 Story 3.2 段（Open Questions）。
 - **结果**：新迁移 `20261211224500_add_order_closed_at` 只加 `closed_at TIMESTAMP(3)`（可空、additive，不回填历史行）；两个写入点都写（缺一统计漏一半）—— `src/order/order-sweeper.ts` 的超时扫描（写注入的扫描时钟，与 `expires_at` 判定同源）与 `src/order/payment.service.ts` 的 fail 回调（写应用时钟）；`paid` 不写该列。`epics.md` 的 Story 3.2 追加「开放项」段，说明 `paid_at` 何时才该补。
-- **事后验证**：**基线**（补列前）`npm test` 15 文件 / 230 项全绿 —— 先跑基线是因为 CR 层「删掉分支后全套仍绿」是读代码推的反证路径，属设计论证，不能当测试证据。**补列后** 15 文件 / **232 项全绿**（`order-timeout.test.ts` 24 → 26，新增两条：`closed_at` 等于注入时钟、`order-only` 分支同样落时刻；`payment-callback.test.ts` 23 项内加断言：fail 写、success 为空），`npm run typecheck` 干净。同轮 CR 的三组补测落地后为 **15 文件 / 239 项**（`payment-callback` 23→27、`order-timeout` 24→26、`config` 9→10）。**反向验证（断言不是恒绿）**：临时把 `data: { status: 'closed', closedAt: now }` 改回 `{ status: 'closed' }`，两条用例立刻变红（`expected null to deeply equal 2026-12-11T00:00:00.000Z` / `…14:45:07.007Z`），回退后 26 项复绿。**另一个写入点的证据**：`tests/payment-callback.test.ts` 的 fail 用例断言 `closed_at` 非空且落在 10s 内，success 用例断言其为 `null` —— 去掉回调侧的写入同样会红。
+- **事后验证**：**基线**（补列前）`npm test` 15 文件 / 230 项全绿 —— 先跑基线是因为 CR 层「删掉分支后全套仍绿」是读代码推的反证路径，属设计论证，不能当测试证据。**补列后** 15 文件 / **232 项全绿**（`order-timeout.test.ts` 24 → 26，新增两条：`closed_at` 等于注入时钟、`order-only` 分支同样落时刻；`payment-callback.test.ts` 23 项内加断言：fail 写、success 为空），`npm run typecheck` 干净。同轮 CR 的三组补测落地后为 **15 文件 / 239 项**（`payment-callback` 23→27、`order-timeout` 26→28、`config` 9→10）。**反向验证（断言不是恒绿）**：临时把 `data: { status: 'closed', closedAt: now }` 改回 `{ status: 'closed' }`，两条用例立刻变红（`expected null to deeply equal 2026-12-11T00:00:00.000Z` / `…14:45:07.007Z`），回退后 26 项复绿。**另一个写入点的证据**：`tests/payment-callback.test.ts` 的 fail 用例断言 `closed_at` 非空且落在 10s 内，success 用例断言其为 `null` —— 去掉回调侧的写入同样会红。
 
 ---
 
@@ -499,7 +499,7 @@
   - **否决「2.1 一并收口」**：下单路径那处是 `SELECT ... FOR UPDATE` **行锁读**，行锁的持有范围由调用方事务决定；抽成座位域函数会把「锁到什么时候」藏进调用顺序里 —— 与 D-049 拒抽通用释放函数同一条理由（判据必须在读代码时看得见）。只搬「读状态」、不搬「锁住行」，是因为前者是座位域的语义，后者是订单事务的时序。
   - **边界要有守卫**：静态扫描比行为测试管用 —— 这条规则被违反时系统照样全绿（2.1、2.5 两次都是）。新增 `tests/module-boundary.test.ts`：`src/order/` 不得出现 `prisma.seat.*` 与触达 `seat` 的裸 SQL，`src/seat/` 不得触达 `order` / `ticket`；2.1 的行锁读以「命中数恒为 1 且必须在 `order.service.ts`」钉成**唯一例外**，多出第二处即红，届时必须重新论证而不是顺手抄一行。
 - **结果**：新增 `src/seat/seat-status.ts`；`order-sweeper.ts` 与 `lock-sweeper.ts` 各删一份 `loadSeatStatuses`、改为调用同一函数（1.3 侧行为不变，它本就在座位域内）；新增 `tests/module-boundary.test.ts`（3 项）。
-- **事后验证**：`npm test` **16 文件 / 243 项全绿**（同轮另加的 `ticket_holder_id_idx` 断言 +1、边界契约 +3），`npm run typecheck` 干净。**反向验证**：把 `prisma.seat.findMany` 放回 `order-sweeper` → 以 `订单域直读了 seat 表：` 变红（`1 failed | 2 passed`）；改回 `readSeatStatuses` 后 3 项复绿。行为侧无回归：关单的 `order-only` 三分支（座位已删 / 已售 / 本就 `available`）与 1.3 的 `ledger-only` 三分支都打真实 PG，重构前后同绿。
+- **事后验证**：`npm test` **16 文件 / 244 项全绿**（同轮另加的 `ticket_holder_id_idx` 断言 +1、边界契约 +3、2.2↔2.5 接缝 +1），`npm run typecheck` 干净。**反向验证**：把 `prisma.seat.findMany` 放回 `order-sweeper` → 以 `订单域直读了 seat 表：` 变红（`1 failed | 2 passed`）；改回 `readSeatStatuses` 后 3 项复绿。行为侧无回归：关单的 `order-only` 三分支（座位已删 / 已售 / 本就 `available`）与 1.3 的 `ledger-only` 三分支都打真实 PG，重构前后同绿。
 
 ---
 
