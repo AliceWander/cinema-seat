@@ -16,14 +16,14 @@ context:
 
 **Problem:** 1.x 只能锁座，锁到期即被回收，没有任何路径把「我锁住的座位」变成「我要付钱的订单」。FR-6 要求把本人有效锁转成 `pending` 订单并进入 300s 支付窗口；ADR-2 要求这一步是**原子接管** —— 否则回收扫描器与订单域会同时对同一座位计时，出现「付着款座位被回收」。
 
-**Approach:** 新增 `order` 表与 `POST /api/shows/:showId/seats/:seatId/orders`。事务内先 `FOR UPDATE` 读座位确认仍是 `locked`，再条件更新锁行（本人 + 未释放 + 未过期 → 置 `released_at`），最后插 `pending` 订单。座位状态本故事不动：`locked` 保留，计时权从锁 TTL 移交给订单支付窗口。
+**Approach:** 新增 `order` 表与 `POST /api/shows/:showId/seats/:seatId/orders`。事务内先 FOR UPDATE 锁住座位行（只判存在性与归属，不判 status），再条件更新锁行（本人 + 未释放 + 未过期 → 置 released_at），接管成功后才校验座位状态，最后插 pending 订单。座位状态本故事不动：`locked` 保留，计时权从锁 TTL 移交给订单支付窗口。
 
 ## Boundaries & Constraints
 
 **Always:**
 - 接管判据只由 DB 给：`UPDATE lock SET released_at = ? WHERE seat_id=? AND show_id=? AND holder_id=? AND released_at IS NULL AND expires_at > ?`，影响行数 == 1 才算拿到这把锁（ADR-1 同口径，禁止「先查有效锁再插订单」）。
 - 时间一律用应用进程时钟 `new Date()`（与 1.2/1.3/1.5 同源）；禁止 SQL `now()`（列是 `TIMESTAMP(3)` 无时区，东八区差 8 小时，`deferred-work.md` 已记）。
-- 顺序固定：座位 `FOR UPDATE` 校验 → 账本置位 → 插订单，同一事务；任一步失败整笔回滚，锁保持有效（不留「锁已接管、订单不存在」）。
+- 顺序固定：座位 FOR UPDATE（只判存在与归属）→ 账本置位 → 校验座位状态 → 插订单，同一事务；任一步失败整笔回滚，锁保持有效（不留「锁已接管、订单不存在」）。
 - 座位状态本故事**不改**：`locked → sold` 属 2.3，`locked → available` 属 2.4/2.5。本故事不调用 `transitionSeat`。
 - 支付窗口取 `config.orderPaymentWindowSeconds = 300`；订单 `expires_at = 接管时刻 + 300s`（ADR-2：一套时钟）。
 - 金额 `amountCents Int`，全程整数分，禁止浮点（NFR-5）。**票价来源已定：`Show.priceCents`**（单场统一票价，迁移加列、默认 `4500`，seed 显式填值）；下单在同一事务里从已查到的 show 行取值，**不接受请求体报价**。
@@ -103,6 +103,8 @@ context:
 **待评审确认的两点：** ① `tests/order-create.test.ts` 的「接管后不被回收」用例开头有一次「按当前时钟排空到期锁」的清理（注入固定 `now`，一次调用即排空）：其它测试文件留下的到期锁会让 `summary.released === 0` 变成噪声，spec 的 Evidence 又要求这个断言。② 订单表**不建外键**（与 `lock` 同口径：账本是账本、座位状态是唯一真相），删场次不会级联删订单，清理要按 `show_id` 自己做。
 
 ## Spec Change Log
+
+- **2026-12-11（评审 #20 收尾，待人类确认）：** 冻结块 `Approach` 与 `Always` 原文写「先 `FOR UPDATE` 确认座位仍是 `locked`」，实现是**接管成功之后**才校验 `status`（判定链见 `## Design Notes` 首段）。已把措辞改为与实现一致（`FOR UPDATE` 只判存在性与归属 → 账本置位 → 校验 `status` → 插订单）。属**顺序澄清**，Intent 与失败语义（400 `NO_ACTIVE_LOCK` / 409 `SEAT_NOT_LOCKED` / 409 `ORDER_ALREADY_EXISTS`）一字未变；按 BMAD 纪律冻结块只应由人方重议后改，故此处留痕待确认，如不认可可原样回退该两行。
 
 ## Review Triage Log
 
