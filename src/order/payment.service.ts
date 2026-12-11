@@ -138,10 +138,14 @@ export async function settlePayment({
         }
 
         // 4. 订单条件更新：`WHERE status = 'pending'` 再确认一次（行锁已保证，但判据留在 SQL 里）。
-        const nextStatus: OrderStatus = result === 'success' ? 'paid' : 'closed';
+        //    `closed_at` 只随 `closed` 写（Story 2.5 / NFR-2）：关单有两个来源 —— 本分支的 fail 回调
+        //    与 `order-sweeper` 的超时扫描，两处都写才不漏统计。应用时钟，与 `expires_at` 同源。
         const updated = await tx.order.updateMany({
           where: { id: orderId, status: 'pending' },
-          data: { status: nextStatus },
+          data:
+            result === 'fail'
+              ? { status: 'closed', closedAt: new Date() }
+              : { status: 'paid' },
         });
         if (updated.count !== 1) throw concurrentConflict();
 

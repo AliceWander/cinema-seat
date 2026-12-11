@@ -122,9 +122,12 @@ async function closeExpiredOrder(
       // 「这条订单还归关单管吗」的唯一判据：`status` 与 `expires_at` 都写在 WHERE 里。
       // 回调抢先（paid）、另一拍抢先（closed）、或订单被外部改脏，都会让这里影响 0 行 ——
       // 此时座位一行都不碰。**先订单后座位**是硬顺序，见文件头。
+      //
+      // `closed_at` 与 `expires_at` 判定共用注入的 `now`（同一个时钟源）：NFR-2 的「关单 ≤5s」
+      // 在库里可回看，且注入时钟的用例能直接断言写入值与注入值一致。2.2 的 fail 回调是第二个写入点。
       const closed = await tx.order.updateMany({
         where: { id: order.id, status: 'pending', expiresAt: { lte: now } },
-        data: { status: 'closed' },
+        data: { status: 'closed', closedAt: now },
       });
 
       if (closed.count !== 1) return { kind: 'skipped' } as const;

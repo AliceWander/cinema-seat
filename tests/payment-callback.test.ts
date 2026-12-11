@@ -93,6 +93,16 @@ function orderStatus(orderId: number): Promise<string | undefined> {
     .then((row) => row?.status);
 }
 
+/**
+ * 关单时刻（Story 2.5 / NFR-2）。`pending → closed` 有**两个**写入点：2.5 的超时扫描与
+ * 2.2 的 fail 回调。缺一统计就漏一半 —— 两处各有一条断言钉住。
+ */
+function closedAt(orderId: number): Promise<Date | null | undefined> {
+  return prisma.order
+    .findUnique({ where: { id: orderId }, select: { closedAt: true } })
+    .then((row) => row?.closedAt);
+}
+
 function ticketCount(orderId: number): Promise<number> {
   return prisma.ticket.count({ where: { orderId } });
 }
@@ -131,6 +141,8 @@ describe('POST /api/payments/callback —— success', () => {
 
     // 三处写入的终态（同一事务）：订单 paid、座位 sold、票恰 1 张且字段与订单一致。
     expect(await orderStatus(orderId)).toBe('paid');
+    // success 不是关单，`closed_at` 必须仍为空 —— 否则 2.5 的关单统计会混进已支付订单。
+    expect(await closedAt(orderId)).toBeNull();
     expect(await seatStatus(seatId)).toBe('sold');
     const tickets = await prisma.ticket.findMany({
       where: { orderId },
@@ -219,6 +231,12 @@ describe('POST /api/payments/callback —— fail', () => {
     expect(await orderStatus(orderId)).toBe('closed');
     expect(await seatStatus(seatId)).toBe('available');
     expect(await ticketCount(orderId)).toBe(0);
+
+    // 关单时刻落库（NFR-2 的生产侧证据）：fail 回调是「关单」的两个写入点之一，
+    // 另一个是 2.5 的 `order-sweeper`（它的用例断言写入值等于注入的扫描时钟）。
+    const closedTime = await closedAt(orderId);
+    expect(closedTime, 'fail 回调必须写 closed_at').not.toBeNull();
+    expect(Math.abs(Date.now() - (closedTime?.getTime() ?? 0))).toBeLessThan(10_000);
 
     // 座位真的能被别人立刻锁走：available 不是账面上的。
     const other = newHolder('after-fail');

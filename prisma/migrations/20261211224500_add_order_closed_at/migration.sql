@@ -1,0 +1,13 @@
+-- Story 2.5（NFR-2 / FR-10）：订单关单时刻落库。
+--
+-- NFR-2 原文：「订单超时未付后，订单关闭且座位释放，上限 ≤5 秒」。此前的证据只在测试内
+-- （注入时钟断言关单发生），生产库无法回看「订单何时离开 pending」；本列让该指标在生产可查。
+--
+-- 只加 closed_at，不加 paid_at：FR-13 只要求「作废必生成退款记录」，无「退款窗口」概念；
+-- FR-14 的对账比的是状态一致性，不比时间。补 paid_at 要改 2.2 已交付的回调事务，
+-- 而 3.2 的退款记录表大概率自带 created_at —— 现在补等于赌 3.2 的形状。
+-- 否决理由与开放项落点见 decision-log.md D-054 / spec-3.2 的 Open Questions。
+--
+-- 可空、additive：历史行（2.5 交付前关闭的订单）没有这个事实，不回填伪造值。
+-- 写入点在两个事务里（order-sweeper 的超时扫描、2.2 settlePayment 的 fail 回调），缺一漏一半。
+ALTER TABLE "order" ADD COLUMN "closed_at" TIMESTAMP(3);

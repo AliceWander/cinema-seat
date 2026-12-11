@@ -105,6 +105,17 @@ model Order {
   amountCents Int         @map("amount_cents")
   /// 支付窗口截止（ADR-2：接管时刻 + `config.orderPaymentWindowSeconds`，应用进程时钟）。
   expiresAt   DateTime    @map("expires_at")
+  /// 关单时刻（`pending → closed` 时写入）。NFR-2 的「超时未付 → 订单关闭 ≤5s」由此在生产库可回看
+  /// （此前只有测试内的注入时钟断言，生产无从核对）。
+  ///
+  /// **两个写入点，缺一统计就漏一半**：`src/order/order-sweeper.ts` 的超时扫描（写注入的扫描时钟，
+  /// 与 `expires_at` 判定同源）与 2.2 `settlePayment` 的 fail 回调（写应用时钟）。`paid` 不写本列。
+  ///
+  /// **不建 `paid_at`**：FR-13 只要求「作废必生成退款记录」，没有「退款窗口」这个概念；
+  /// FR-14 的对账比的是「座位状态 ↔ 订单/票」一致性，不比时间。补 `paid_at` 要改 2.2 已交付的
+  /// 回调事务，而 3.2 的退款记录表大概率自带 `created_at` —— 现在补等于赌 3.2 的形状
+  /// （否决理由见 `decision-log.md` D-054，开放项记在 3.2 spec 的 Open Questions）。
+  closedAt    DateTime?   @map("closed_at")
   createdAt   DateTime    @default(now()) @map("created_at")
 
   @@index([holderId, status])

@@ -121,6 +121,16 @@ function seatStatus(seatId: number): Promise<SeatStatus | undefined> {
     .then((row) => row?.status);
 }
 
+/**
+ * 关单时刻（Story 2.5 / NFR-2）。`pending → closed` 有**两个**写入点：本扫描器与 2.2 的 fail 回调。
+ * 上面用注入的扫描时钟写，所以注入值与库值可以逐值比对 —— 这条断言就是「NFR-2 在生产可查」的证据。
+ */
+function closedAt(orderId: number): Promise<Date | null | undefined> {
+  return prisma.order
+    .findUnique({ where: { id: orderId }, select: { closedAt: true } })
+    .then((row) => row?.closedAt);
+}
+
 function ticketCount(orderId: number): Promise<number> {
   return prisma.ticket.count({ where: { orderId } });
 }
@@ -218,6 +228,38 @@ describe('sweepExpiredOrders：I/O 矩阵', () => {
     expect(await orderStatus(orderId)).toBe('closed');
     expect(await seatStatus(seatId)).toBe('available');
     expect(await ticketCount(orderId)).toBe(0);
+  });
+
+  it('关单写入 closed_at，值等于注入的扫描时钟（NFR-2 的生产侧证据）', async () => {
+    const showId = await newShow();
+    const seatId = await newSeat(showId);
+    const { orderId } = await newPendingOrder(showId, seatId, newHolder('closed-at'));
+    // 固定注入值：写进库的必须就是判定过期用的那个时钟，而不是服务端 now() ——
+    // 否则「关单 ≤5s」只能靠测试内的相对时间断言，生产库里仍无从回看。
+    const now = new Date(Date.parse('2026-12-11T00:00:00.000Z'));
+    await expireOrder(orderId, new Date(now.getTime() - 60_000));
+
+    await sweepExpiredOrders({ now });
+
+    expect(await orderStatus(orderId)).toBe('closed');
+    expect(await closedAt(orderId)).toEqual(now);
+  });
+
+  it('座位已不在 locked 的「仅关单」分支也写 closed_at（关单是出口，不能漏统计）', async () => {
+    const showId = await newShow();
+    const seatId = await newSeat(showId);
+    const { orderId } = await newPendingOrder(showId, seatId, newHolder('order-only'));
+    // 绕过状态机把座位改成 available，制造 order-only 分支（座位脏，但订单仍须被关）。
+    await prisma.seat.update({ where: { id: seatId }, data: { status: 'available' } });
+    const now = new Date();
+    await expireOrder(orderId, new Date(now.getTime() - 60_000));
+
+    const summary = await sweepExpiredOrders({ now });
+
+    expect(summary.orderOnly).toBeGreaterThanOrEqual(1);
+    expect(await orderStatus(orderId)).toBe('closed');
+    // 只关单、不动座位的分支同样要落关单时刻：统计口径是「离开 pending 的时刻」，不是「放座的时刻」。
+    expect(await closedAt(orderId)).toEqual(now);
   });
 
   it('再扫同一单：已 closed 不再命中（scanned 只等于此刻库里的到期 pending 数）', async () => {
