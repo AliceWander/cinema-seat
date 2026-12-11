@@ -45,3 +45,23 @@ model Seat {
   @@index([showId, status])
   @@map("seat")
 }
+
+/// 持锁账本（ADR-3：只是账本，禁止用它反推 seat.status）。
+/// 不设反向关系：座位状态的唯一入口是 seat.status 的条件更新，账本对座位没有级联语义。
+/// 「一个座位至多一条有效持锁」由迁移里的偏唯一索引
+/// `UNIQUE (seat_id, show_id) WHERE released_at IS NULL` 物理保证（ADR-1）；
+/// Prisma schema 无法表达该索引，故只声明普通索引。
+model Lock {
+  id         Int       @id @default(autoincrement())
+  seatId     Int       @map("seat_id")
+  showId     Int       @map("show_id")
+  /// 持锁方身份：前端 localStorage 的 clientId（不防伪造）。
+  holderId   String    @map("holder_id")
+  /// 锁有效性唯一真相源（ADR-2）；禁止另加 is_active 之类的第二真相。
+  expiresAt  DateTime  @map("expires_at")
+  /// 置位即「已释放 / 已由订单接管」，此后不再属于有效持锁。
+  releasedAt DateTime? @map("released_at")
+
+  @@index([seatId, releasedAt])
+  @@map("lock")
+}

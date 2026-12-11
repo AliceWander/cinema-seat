@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolveDatabaseUrl } from '../src/shared/config';
+import { config, resolveDatabaseUrl } from '../src/shared/config';
 
 describe('resolveDatabaseUrl', () => {
   it('缺失或空白时直接失败，并指出 .env.example', () => {
@@ -17,5 +17,13 @@ describe('resolveDatabaseUrl', () => {
     expect(resolveDatabaseUrl('  postgresql://u:p@localhost:5432/db  ')).toBe(
       'postgresql://u:p@localhost:5432/db',
     );
+  });
+});
+
+describe('config', () => {
+  it('锁 TTL 钉死在 ADR-2 的 120 秒', () => {
+    // 写死字面量而不是拿 config 与自己比较：锁座的 expiresAt 用例会引用这个值，
+    // 若这里也跟着漂移，那些用例会变成恒真。
+    expect(config.lockTtlSeconds).toBe(120);
   });
 });

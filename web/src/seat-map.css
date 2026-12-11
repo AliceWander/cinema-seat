@@ -136,6 +136,17 @@ body {
   font-size: 13px;
 }
 
+/* 锁座成功的提示（与错误条同位置，但用「可选」语义的绿色，避免和告警混为一谈）。 */
+.page__notice {
+  margin: 0;
+  padding: 10px 14px;
+  border: 1px solid var(--seat-available-border);
+  border-radius: 8px;
+  background: var(--seat-available-bg);
+  color: var(--seat-available-text);
+  font-size: 14px;
+}
+
 .page__main {
   background: var(--surface);
   border: 1px solid #e2e8f0;

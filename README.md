@@ -1,7 +1,7 @@
 # 电影票选座系统
 
 > 软件项目管理 · BMAD-Method 与多智能体敏捷开发 · 课程作业
-> 当前阶段：**第 2 周 · 规划与方案完成，M2 架构答辩就绪**
+> 当前阶段：**第 2–3 周 · Story 1.1 / 1.2 已落地，并发锁座互斥有真库证据**
 
 ## 1. 项目简介
 
@@ -21,7 +21,7 @@
 | 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
 | 方案 · 项目上下文 | ✅ 完成 | `AGENTS.md`：12 条实现规则（交付前改名为 `project-context.md`） |
 | 方案 · 冲刺规划 | ✅ 完成 | `sprint-status.yaml`：14 条故事全部 `backlog`（过程证据起点） |
-| 实施 · 源码与测试 | ⬜ 未开始 | — |
+| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、Story 1.2 并发锁座（49 项测试全绿，含 N=100 并发与 P95） |
 | 复盘与交付 | ⬜ 未开始 | — |
 
 > 本节随课程推进同步更新。仓库中未出现的产物，即代表尚未生成——不以计划代替事实。
@@ -60,11 +60,31 @@ npm run dev
 - 健康检查：`curl -s -o /dev/null -w "%{http_code}" localhost:3000/health` → `200`
 - 选座页：<http://localhost:5173>（`/api` 由 Vite 代理到 Express）
 - 只读接口：`GET /api/shows`、`GET /api/shows/:showId/seats`
+- 锁座接口：`POST /api/shows/:showId/seats/:seatId/lock`，需带头 `X-Client-Id`（8–64 位 `[A-Za-z0-9_-]`）；成功 201，座位非可选 409（`SEAT_NOT_AVAILABLE`），座位不在该场次 404（`SEAT_NOT_FOUND`）
+  - 400（`INVALID_ARGUMENT`）：缺 `X-Client-Id`、头形状非法（长度不在 8–64 或含其它字符）、`showId`/`seatId` 不是正整数 —— 这些请求都不触达数据库
 - 独立启动：`npm run dev:api` / `npm run dev:web`；测试 `npm test`（需库可达，缺失表时自动补迁移）；类型检查 `npm run typecheck`
 
 `DATABASE_URL` 没有默认值：缺失或空白时，服务与测试都在导入阶段直接失败，并提示执行 `cp .env.example .env`（`.env` 不入库）。唯一宽容的点是 `prisma generate` —— `postinstall` 早于 `cp .env`，而生成不需要真库；`migrate` / `db seed` 仍会自己要求真实连接串（这条不对称是有意的，见 `prisma.config.ts`）。数据库不可达时接口直接失败，不使用 mock/SQLite 顶替。
 
-当前故事（1.1）只做展示：进入页面拉取一次座位图，另有「刷新座位图」按钮；不做轮询与推送（实时推送在 1.2 锁座之后提供）。
+当前故事（1.2）已能点选可选座位锁座：成功后座位乐观置灰、409 显示「已被选择」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。锁 TTL=120s，**到期回收属 Story 1.3**，在 1.3 落地前过期锁不会自动回到可选（已知降级，见 `_bmad-output/implementation-artifacts/deferred-work.md`）。身份是前端 `localStorage` 的 `clientId`，不防伪造，1.5 的限购口径为「同一浏览器」。
+
+**1.3 落地前如何手工释放被锁的座位**（演示自救）：锁表只是账本、座位状态才是真相，两步都要写。先查要放的锁：
+
+```sql
+SELECT id, seat_id, show_id, holder_id, expires_at
+FROM "lock" WHERE released_at IS NULL ORDER BY expires_at;
+```
+
+再按锁号释放这一把（同一条事务原则：先置 `released_at`，再把座位放回 `available`）：
+
+```sql
+BEGIN;
+UPDATE "lock" SET released_at = now() WHERE seat_id = <SEAT_ID> AND released_at IS NULL;
+UPDATE "seat" SET status = 'available' WHERE id = <SEAT_ID> AND status = 'locked';
+COMMIT;
+```
+
+只想清掉全场次的有效锁时，把两句的 `seat_id = <SEAT_ID>` 换成 `show_id = <SHOW_ID>`（座位那条对应换成 `WHERE show_id = <SHOW_ID> AND status = 'locked'`）。注意：重置后重新 `npm run db:seed` 会把种子场次的座位状态写回 80/10/6，但不会删锁表里的行。
 
 ## 6. 目录结构
 
@@ -101,30 +121,37 @@ cinema-seat/
 │   └── implementation-artifacts/
 │       ├── sprint-status.yaml       ✅ 故事状态（交付前移到仓库根）
 │       ├── epic-1-context.md        ✅ Epic 1 上下文
-│       └── spec-1-1-seat-map-display.md ✅ Story 1.1 规格
+│       ├── spec-1-1-seat-map-display.md ✅ Story 1.1 规格
+│       ├── spec-1-2-seat-lock-mutex.md  ✅ Story 1.2 规格（含评审三轮发现与决策）
+│       └── deferred-work.md         ✅ 已确认但不在当前故事范围内的事项
 ├── prisma/
-│   ├── schema.prisma        ✅ Show / Seat + SeatStatus 枚举、索引与唯一约束
+│   ├── schema.prisma        ✅ Show / Seat / Lock + SeatStatus 枚举、索引（偏唯一索引在迁移 SQL）
 │   ├── seed.ts              ✅ 确定性种子：1 场次 · 8×12=96 座（80/10/6）
-│   └── migrations/          ✅ 迁移 SQL（Prisma 约定目录）
+│   └── migrations/          ✅ 迁移 SQL（含 `UNIQUE (seat_id, show_id) WHERE released_at IS NULL`）
 ├── src/                     ✅ 应用源码（模块化单体）
 │   ├── app.ts               # Express 装配：/health、座位域路由、404 与错误中间件
 │   ├── server.ts            # 启动与优雅关闭
-│   ├── seat/                # 座位域：seat-map.service.ts（聚合查询）、seat-map.routes.ts
-│   ├── shared/              # 跨域共享：config.ts、db.ts、errors.ts
+│   ├── seat/                # 座位域：seat-map.*、lock.*、seat-state.ts（状态机唯一入口）、params.ts
+│   ├── shared/              # 跨域共享：config.ts、db.ts、errors.ts、identity.ts
 │   ├── order/               ⬜ Epic 2：下单、出票、支付回调
 │   ├── ops/                 ⬜ Epic 3：监控、强制回收/作废、对账
 │   └── generated/           # prisma generate 产物（已 gitignore，不入库）
 ├── web/                     ✅ 前端 SPA（Vite + React 19）
 │   ├── index.html
 │   ├── vite.config.ts       # dev 时 /api 代理到 Express
-│   └── src/                 # main.tsx、App.tsx、SeatMap.tsx、api.ts、types.ts、seat-map.css
+│   └── src/                 # main.tsx、App.tsx（1s 轮询）、SeatMap.tsx、api.ts、client-id.ts、types.ts、seat-map.css
 ├── tests/
-│   ├── global-setup.ts      ✅ 真实库探测 + 缺失表时补迁移（禁止 mock/SQLite 顶替）
-│   ├── seat-map.test.ts     ✅ 接口与边界（supertest + Vitest）
-│   └── seat-map.dom.test.tsx ✅ 三态 class 互斥与 CSS 契约（jsdom）
-├── decision-log.md          ✅ 人机决策日志（34 条，其中 24 条否决/实质修改）
+│   ├── global-setup.ts      ✅ 真实库探测 + 缺失表（seat/show/lock）时补迁移（禁止 mock/SQLite 顶替）
+│   ├── seat-map.test.ts     ✅ 座位图接口与边界（supertest + Vitest）
+│   ├── lock.test.ts         ✅ 锁座 I/O 矩阵 + 非法跃迁 + 偏索引兜底 + P95
+│   ├── concurrency/lock-mutex.test.ts ✅ N=100 并发抢同座（NFR-1）
+│   ├── seat-map.dom.test.tsx ✅ 三态 class 互斥与 CSS 契约（jsdom）
+│   ├── app-lock.dom.test.tsx ✅ 轮询可见性、锁座反馈、后台失败不弹错误条（jsdom）
+│   ├── client-id.test.ts    ✅ 前端 clientId 与后端校验形状同源
+│   └── seat-contract.test.ts ✅ 座位状态枚举契约（后端 enum ↔ web 类型 ↔ CSS）
+├── decision-log.md          ✅ 人机决策日志（37 条，其中 26 条否决/实质修改）
 ├── retrospective.md         ⬜ 复盘报告（待实验 A 完成）
 └── docs/                    ⬜ 待建：ai-sessions/ 存放各工作流会话记录
 ```
 
-`src/order`、`src/ops` 与 `tests/concurrency`、`tests/e2e` 仍为待建（Epic 2 / Epic 3），目录命名以架构脊柱的 Structural Seed 为准。
+`src/order`、`src/ops` 与 `tests/e2e` 仍为待建（Epic 2 / Epic 3），目录命名以架构脊柱的 Structural Seed 为准。

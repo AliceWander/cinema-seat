@@ -31,4 +31,10 @@ export function resolveDatabaseUrl(raw: string | undefined): string {
 export const config = {
   port: resolvePort(process.env.PORT),
   databaseUrl: resolveDatabaseUrl(process.env.DATABASE_URL),
+  /**
+   * 锁 TTL（秒）：锁能活多久。ADR-2 定死 120，不做环境变量可调。
+   * 注意与「回收时延」是两件事：到期后座位多久回到可选，由扫描周期决定（1.3，周期 1s，
+   * 约束「TTL + 一个扫描周期 ≤ 5s」是 NFR-2 的回收指标，不是这个值的指标）。
+   */
+  lockTtlSeconds: 120,
 } as const;

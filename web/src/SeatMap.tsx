@@ -38,13 +38,17 @@ function maxColumn(seats: SeatView[]): number {
 interface SeatMapProps {
   seats: SeatView[];
   loading: boolean;
+  /** 点可选座位触发锁座；不传则座位图保持只读（1.1 的契约不变）。 */
+  onSelect?: (seat: SeatView) => void;
+  /** 正在锁座的座位：只禁用它自己，避免重复点击，也不让整张图闪 loading。 */
+  pendingSeatId?: number | null;
 }
 
 /**
  * 座位图：CSS Grid 渲染。每个座位元素只挂一个状态 class
  * （seat--available / seat--locked / seat--sold），三者互斥。
  */
-export function SeatMap({ seats, loading }: SeatMapProps) {
+export function SeatMap({ seats, loading, onSelect, pendingSeatId = null }: SeatMapProps) {
   const rows = useMemo(() => groupByRow(seats), [seats]);
   const columnCount = useMemo(() => maxColumn(seats), [seats]);
   const availableCount = seats.filter((seat) => seat.status === 'available').length;
@@ -72,21 +76,27 @@ export function SeatMap({ seats, loading }: SeatMapProps) {
               {row.label}
             </span>
             <div className="seat-row__seats">
-              {row.seats.map((seat) => (
-                <button
-                  key={seat.id}
-                  type="button"
-                  className={`seat seat--${seat.status}`}
-                  style={{ gridColumn: Number(seat.colLabel) || undefined }}
-                  // 1.1 只读：已锁/已售不可点；可选座位的锁座交互留给 1.2。
-                  disabled={seat.status !== 'available'}
-                  aria-label={`${seat.rowLabel}${seat.colLabel} ${STATUS_LABEL[seat.status]}`}
-                  data-seat={`${seat.rowLabel}${seat.colLabel}`}
-                  data-seat-status={seat.status}
-                >
-                  {seat.colLabel}
-                </button>
-              ))}
+              {row.seats.map((seat) => {
+                const selectable = seat.status === 'available';
+                const pending = pendingSeatId === seat.id;
+
+                return (
+                  <button
+                    key={seat.id}
+                    type="button"
+                    className={`seat seat--${seat.status}`}
+                    style={{ gridColumn: Number(seat.colLabel) || undefined }}
+                    // 已锁/已售不可点；可选座位发起锁座（1.2）。
+                    disabled={!selectable || pending}
+                    aria-label={`${seat.rowLabel}${seat.colLabel} ${STATUS_LABEL[seat.status]}`}
+                    data-seat={`${seat.rowLabel}${seat.colLabel}`}
+                    data-seat-status={seat.status}
+                    onClick={selectable ? () => onSelect?.(seat) : undefined}
+                  >
+                    {seat.colLabel}
+                  </button>
+                );
+              })}
             </div>
           </div>
         ))}

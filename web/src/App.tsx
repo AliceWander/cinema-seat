@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
-import { fetchSeatMap, fetchShows } from './api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { API_ERROR_CODES, ApiError, fetchSeatMap, fetchShows, lockSeat } from './api';
+import { getClientId } from './client-id';
 import { SeatMap } from './SeatMap';
-import type { SeatMapResponse, ShowSummary } from './types';
+import type { SeatMapResponse, SeatView, ShowSummary } from './types';
 
 const timeFormatter = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
@@ -20,7 +21,14 @@ const clockFormatter = new Intl.DateTimeFormat('zh-CN', {
   hour12: false,
 });
 
+/**
+ * 轮询周期。只是「别人锁了座，我这边多久看到」的新鲜度参数，不是业务 TTL：
+ * 页面对 `visibilityState === 'visible'` 才轮询，后台标签页不跑。
+ */
+const POLL_INTERVAL_MS = 1000;
+
 function errorMessage(error: unknown): string {
+  if (error instanceof ApiError) return `${error.message}（${error.code}）`;
   return error instanceof Error ? error.message : '未知错误';
 }
 
@@ -41,7 +49,6 @@ export default function App() {
   const [showsError, setShowsError] = useState<string | null>(null);
 
   const [selectedShowId, setSelectedShowId] = useState<number | null>(null);
-  const [refreshToken, setRefreshToken] = useState(0);
 
   const [seatMap, setSeatMap] = useState<SeatMapResponse | null>(null);
   // 首帧即加载态：否则 seatMap=null + loading=false 会闪一下「暂无座位」。
@@ -49,6 +56,22 @@ export default function App() {
   const [seatMapError, setSeatMapError] = useState<string | null>(null);
   const [seatMapStale, setSeatMapStale] = useState(false);
   const [refreshedAt, setRefreshedAt] = useState<Date | null>(null);
+
+  const [lockingSeatId, setLockingSeatId] = useState<number | null>(null);
+  const [lockNotice, setLockNotice] = useState<string | null>(null);
+  const [lockError, setLockError] = useState<string | null>(null);
+
+  // 每次读数自增；只有最新一次的响应可以落到 state（切场次 / 手动刷新 / 轮询会互相追尾）。
+  const requestSeq = useRef(0);
+  const inFlight = useRef<AbortController | null>(null);
+  const foregroundInFlight = useRef(false);
+  const backgroundInFlight = useRef(false);
+  // 异步回调里拿「此刻在看哪个场次」，不能用闭包里的旧 selectedShowId。
+  const selectedShowIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    selectedShowIdRef.current = selectedShowId;
+  }, [selectedShowId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -77,43 +100,159 @@ export default function App() {
     };
   }, []);
 
-  // 进入页面拉取一次；手动刷新用 refreshToken 触发同一条路径（不做轮询/推送）。
+  /**
+   * 座位图读取的唯一入口：前台（首屏 / 手动刷新）与后台（轮询）共用同一个读接口。
+   * background=true 时绝不置 loading、绝不写错误条 —— 否则每秒轮询会让 UI 一直闪。
+   */
+  const loadSeatMap = useCallback(
+    async (showId: number, options: { background?: boolean } = {}): Promise<void> => {
+      const background = options.background === true;
+
+      if (background) {
+        // 前台请求优先，轮询让路；上一拍轮询还没回就跳过本拍。
+        // 关键：**不 abort 在途请求** —— 服务端响应 ≥1s 时，每拍都取消上一拍会让座位图永不更新，
+        // 而且被取消的那一次连「已过期」都不会标。
+        if (foregroundInFlight.current || backgroundInFlight.current) return;
+        backgroundInFlight.current = true;
+      } else {
+        foregroundInFlight.current = true;
+        // 手动的前台请求可以抢占在途的轮询（它自己会因 abort 静默退出）。
+        inFlight.current?.abort();
+        // 被抢占的那一拍不会再走「当前这次」的清理，标记必须在这里交接掉。
+        backgroundInFlight.current = false;
+      }
+
+      requestSeq.current += 1;
+      const seq = requestSeq.current;
+      const controller = new AbortController();
+      inFlight.current = controller;
+
+      if (!background) {
+        setSeatMapLoading(true);
+        setSeatMapError(null);
+      }
+
+      try {
+        const response = await fetchSeatMap(showId, controller.signal);
+        if (seq !== requestSeq.current) return;
+        setSeatMap(response);
+        setRefreshedAt(new Date());
+        setSeatMapStale(false);
+        // 成功即证明数据是新的：连带清掉上一次（可能是前台）失败留下的错误条。
+        setSeatMapError(null);
+      } catch (error) {
+        // 被更新的请求取代、或调用方主动取消：静默丢弃。
+        if (controller.signal.aborted || seq !== requestSeq.current) return;
+        // 后台失败只标「数据已过期」：不弹错误条、不置 loading（spec 的 Always 约束）。
+        setSeatMapStale(true);
+        if (!background) setSeatMapError(errorMessage(error));
+      } finally {
+        if (background) {
+          // 只有「仍是当前这次」时才放手：被抢占时标记已由抢占方交接，别把新的一拍误标成空闲。
+          if (inFlight.current === controller) backgroundInFlight.current = false;
+        } else if (seq === requestSeq.current) {
+          foregroundInFlight.current = false;
+          setSeatMapLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  // 进入页面 / 切场次拉取一次（1.1 的行为不变）。
   useEffect(() => {
     if (selectedShowId === null) {
       setSeatMap(null);
       return;
     }
 
-    const controller = new AbortController();
-    let cancelled = false;
-
-    setSeatMapLoading(true);
-    setSeatMapError(null);
-
-    fetchSeatMap(selectedShowId, controller.signal)
-      .then((response) => {
-        if (cancelled) return;
-        setSeatMap(response);
-        setRefreshedAt(new Date());
-        setSeatMapStale(false);
-      })
-      .catch((error: unknown) => {
-        if (cancelled || controller.signal.aborted) return;
-        setSeatMapError(errorMessage(error));
-        // 保留旧图供参考，但标记为不可信，避免把过期数据当最新。
-        setSeatMapStale(true);
-      })
-      .finally(() => {
-        if (!cancelled) setSeatMapLoading(false);
-      });
+    void loadSeatMap(selectedShowId);
 
     return () => {
-      cancelled = true;
-      controller.abort();
+      inFlight.current?.abort();
     };
-  }, [selectedShowId, refreshToken]);
+  }, [selectedShowId, loadSeatMap]);
+
+  // 页面可见时每秒轮询同一读接口；后台标签页不跑，可见性变化后下一拍自动恢复。
+  useEffect(() => {
+    if (selectedShowId === null) return;
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      void loadSeatMap(selectedShowId, { background: true });
+    }, POLL_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [selectedShowId, loadSeatMap]);
 
   const visibleSeatMap = seatMap !== null && seatMap.show.id === selectedShowId ? seatMap : null;
+
+  const handleSelectSeat = useCallback(
+    async (seat: SeatView): Promise<void> => {
+      if (selectedShowId === null) return;
+
+      if (lockingSeatId !== null) {
+        // 不静默：上一把锁还在途时点其它座位，要让用户知道页面没卡死。
+        setLockNotice('正在锁定上一个座位，请稍候…');
+        return;
+      }
+
+      const showId = selectedShowId;
+      const label = `${seat.rowLabel}${seat.colLabel}`;
+      setLockingSeatId(seat.id);
+      setLockNotice(null);
+      setLockError(null);
+
+      // 请求在途时切了场次：回来的结果属于旧场次，一律丢弃，不能写进旧场次的提示条。
+      const isCurrentShow = (): boolean => selectedShowIdRef.current === showId;
+
+      try {
+        await lockSeat(showId, seat.id, getClientId());
+        if (!isCurrentShow()) return;
+
+        // 先作废在途的读请求：早于 POST 发出的轮询响应若落在置灰之后，
+        // 会把乐观置灰覆盖回 available（座位重新变可点）。
+        requestSeq.current += 1;
+        inFlight.current?.abort();
+        inFlight.current = null;
+        foregroundInFlight.current = false;
+        backgroundInFlight.current = false;
+        setSeatMapLoading(false);
+
+        // 乐观置灰：不等下一拍轮询，点击者立刻看到「这个座位是我的」。
+        setSeatMap((current) =>
+          current === null || current.show.id !== showId
+            ? current
+            : {
+                ...current,
+                seats: current.seats.map((item) =>
+                  item.id === seat.id ? { ...item, status: 'locked' as const } : item,
+                ),
+              },
+        );
+        setLockNotice(`已锁定 ${label}`);
+
+        // 再拉一拍后台刷新，与库对齐（这拍的 seq 比被作废的那次新，能正常落地）。
+        void loadSeatMap(showId, { background: true });
+      } catch (error) {
+        if (!isCurrentShow()) return;
+
+        if (error instanceof ApiError && error.code === API_ERROR_CODES.SEAT_NOT_AVAILABLE) {
+          // 409：座位已被别人先锁，或已售 —— 必须说清是「已被选择」，不能静默。
+          setLockError(`${label} 已被选择，请换一个座位`);
+        } else {
+          setLockError(`${label} 锁座失败：${errorMessage(error)}`);
+        }
+        // 失败后拉一次最新座位图，让座位按库里的事实（已锁 / 已售）显示。
+        void loadSeatMap(showId, { background: true });
+      } finally {
+        setLockingSeatId(null);
+      }
+    },
+    [selectedShowId, lockingSeatId, loadSeatMap],
+  );
 
   return (
     <div className="page">
@@ -135,6 +274,13 @@ export default function App() {
               onChange={(event) => {
                 const value = event.currentTarget.value;
                 setSelectedShowId(value === '' ? null : Number(value));
+                // 与场次绑定的残留一律清掉：否则页脚还显示上一场次的数据时间，
+                // 上一场次没回来的 POST 还会用「正在锁定上一个座位」挡住新场次的第一次点击。
+                setLockNotice(null);
+                setLockError(null);
+                setSeatMapStale(false);
+                setRefreshedAt(null);
+                setLockingSeatId(null);
               }}
               disabled={shows.length === 0}
             >
@@ -150,7 +296,9 @@ export default function App() {
           <button
             type="button"
             className="button"
-            onClick={() => setRefreshToken((token) => token + 1)}
+            onClick={() => {
+              if (selectedShowId !== null) void loadSeatMap(selectedShowId);
+            }}
             disabled={selectedShowId === null || seatMapLoading}
           >
             {seatMapLoading ? '刷新中…' : '刷新座位图'}
@@ -168,6 +316,16 @@ export default function App() {
           座位图刷新失败：{seatMapError}
         </p>
       ) : null}
+      {lockError !== null ? (
+        <p className="page__error" role="alert">
+          {lockError}
+        </p>
+      ) : null}
+      {lockNotice !== null ? (
+        <p className="page__notice" role="status">
+          {lockNotice}
+        </p>
+      ) : null}
 
       <main className="page__main">
         {showsLoading ? <p className="seat-map__hint">场次加载中…</p> : null}
@@ -176,22 +334,27 @@ export default function App() {
         ) : null}
         {!showsLoading && shows.length > 0 ? (
           <>
-            {seatMapStale && visibleSeatMap !== null ? (
+            {seatMapError !== null && visibleSeatMap !== null ? (
               <p className="page__warning" role="status">
                 刷新失败，下面是上次成功获取的座位图，可能已过期。
               </p>
             ) : null}
-            <SeatMap seats={visibleSeatMap?.seats ?? []} loading={seatMapLoading} />
+            <SeatMap
+              seats={visibleSeatMap?.seats ?? []}
+              loading={seatMapLoading}
+              onSelect={handleSelectSeat}
+              pendingSeatId={lockingSeatId}
+            />
           </>
         ) : null}
       </main>
 
       <footer className="page__footer">
-        <span>进入页面时拉取一次；状态更新请点「刷新座位图」（实时推送在 1.2 锁座之后提供）。</span>
+        <span>点可选座位即锁定；页面可见时每秒自动刷新座位状态，也可手动刷新。</span>
         {refreshedAt !== null ? (
           <span>
             数据时间：{clockFormatter.format(refreshedAt)}
-            {seatMapStale ? '（已过期，刷新失败）' : ''}
+            {seatMapStale ? '（已过期，等待下次刷新成功）' : ''}
           </span>
         ) : null}
       </footer>

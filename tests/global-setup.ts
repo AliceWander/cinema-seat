@@ -19,16 +19,23 @@ export async function setup(): Promise<void> {
   }
 
   const rows = await prisma.$queryRaw<
-    { seatTable: string | null; showTable: string | null }[]
+    { seatTable: string | null; showTable: string | null; lockTable: string | null }[]
   >`
     SELECT to_regclass('public.seat')::text AS "seatTable",
-           to_regclass('public.show')::text AS "showTable"
+           to_regclass('public.show')::text AS "showTable",
+           to_regclass('public.lock')::text AS "lockTable"
   `;
   const tables = rows[0];
 
-  // 半迁移态（有 seat 无 show）同样要补迁移，否则测试会以「表不存在」的伪原因失败。
-  if (tables === undefined || tables.seatTable === null || tables.showTable === null) {
-    console.log('[tests] 未检测到完整的 seat/show 表，执行 prisma migrate deploy…');
+  // 半迁移态（有 seat 无 show、或有 seat/show 无 lock）同样要补迁移，
+  // 否则测试会以「表不存在」的伪原因失败，而不是自愈。
+  if (
+    tables === undefined ||
+    tables.seatTable === null ||
+    tables.showTable === null ||
+    tables.lockTable === null
+  ) {
+    console.log('[tests] 未检测到完整的 seat/show/lock 表，执行 prisma migrate deploy…');
     execSync('npx prisma migrate deploy', { stdio: 'inherit' });
   }
 

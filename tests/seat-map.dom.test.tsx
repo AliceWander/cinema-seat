@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { render } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SeatMap } from '../web/src/SeatMap';
 import type { SeatStatus, SeatView } from '../web/src/types';
 
@@ -49,6 +49,42 @@ describe('SeatMap 渲染', () => {
     expect(available?.disabled).toBe(false);
     expect(locked?.disabled).toBe(true);
     expect(sold?.disabled).toBe(true);
+  });
+
+  it('点可选座位触发 onSelect；已锁/已售不触发（锁座入口只开给可选座）', () => {
+    const onSelect = vi.fn();
+    const { container } = render(<SeatMap seats={SEATS} loading={false} onSelect={onSelect} />);
+    const [available, locked, sold] = seatElements(container);
+
+    available?.click();
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith(SEATS[0]);
+
+    // disabled 按钮在浏览器里不派发 click；这里显式点一次，确保即便被调用也没有出口。
+    locked?.click();
+    sold?.click();
+    expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it('锁座进行中的座位被禁用，其余可选座位仍可点', () => {
+    const onSelect = vi.fn();
+    const seats: SeatView[] = [
+      { id: 10, rowLabel: 'A', colLabel: '1', status: 'available' },
+      { id: 11, rowLabel: 'A', colLabel: '2', status: 'available' },
+    ];
+    const { container } = render(
+      <SeatMap seats={seats} loading={false} onSelect={onSelect} pendingSeatId={10} />,
+    );
+    const [pending, idle] = seatElements(container);
+
+    expect(pending?.disabled).toBe(true);
+    expect(idle?.disabled).toBe(false);
+
+    pending?.click();
+    expect(onSelect).not.toHaveBeenCalled();
+
+    idle?.click();
+    expect(onSelect).toHaveBeenCalledWith(seats[1]);
   });
 
   it('无座位时显示「暂无座位」', () => {

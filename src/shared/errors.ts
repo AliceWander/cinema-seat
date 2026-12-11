@@ -5,6 +5,8 @@
 export const ErrorCodes = {
   INVALID_ARGUMENT: 'INVALID_ARGUMENT',
   SHOW_NOT_FOUND: 'SHOW_NOT_FOUND',
+  SEAT_NOT_FOUND: 'SEAT_NOT_FOUND',
+  SEAT_NOT_AVAILABLE: 'SEAT_NOT_AVAILABLE',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -41,6 +43,22 @@ export function showNotFound(showId: number): AppError {
 
 export function routeNotFound(method: string, path: string): AppError {
   return new AppError(ErrorCodes.NOT_FOUND, 404, `路由不存在：${method} ${path}`);
+}
+
+/** 座位不存在，或存在但不属于请求里的场次 —— 两者对外都是「这个场次里没有这座位」。 */
+export function seatNotFound(seatId: number, showId: number): AppError {
+  return new AppError(ErrorCodes.SEAT_NOT_FOUND, 404, `场次 ${showId} 下不存在座位：${seatId}`);
+}
+
+/**
+ * 座位当下不可锁（409）。failedStatus 只用于拼文案，不参与判定：
+ * 判定永远是「条件更新影响行数 == 1」（ADR-1），这里拿到的状态是判定之后补读的。
+ * 文案区分「已被他人锁」与「已售」，前端据此不必自己去猜失败原因。
+ */
+export function seatNotAvailable(failedStatus: 'available' | 'locked' | 'sold'): AppError {
+  const reason =
+    failedStatus === 'sold' ? '该座位已售出，请选择其他座位' : '该座位已被他人锁定，请选择其他座位';
+  return new AppError(ErrorCodes.SEAT_NOT_AVAILABLE, 409, reason);
 }
 
 export function internalError(): AppError {
