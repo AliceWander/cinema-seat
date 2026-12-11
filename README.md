@@ -21,7 +21,7 @@
 | 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
 | 方案 · 项目上下文 | ✅ 完成 | `AGENTS.md`：12 条实现规则（交付前改名为 `project-context.md`） |
 | 方案 · 冲刺规划 | ✅ 完成 | `sprint-status.yaml`：14 条故事全部 `backlog`（过程证据起点） |
-| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、Story 1.2 并发锁座（62 项测试全绿，含 N=100 并发与 P95） |
+| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、Story 1.2 并发锁座、Story 1.3 到期回收（75 项测试全绿，含 N=100 并发、P95 与 1s 回收周期） |
 | 复盘与交付 | ⬜ 未开始 | — |
 
 > 本节随课程推进同步更新。仓库中未出现的产物，即代表尚未生成——不以计划代替事实。
@@ -66,9 +66,9 @@ npm run dev
 
 `DATABASE_URL` 没有默认值：缺失或空白时，服务与测试都在导入阶段直接失败，并提示执行 `cp .env.example .env`（`.env` 不入库）。唯一宽容的点是 `prisma generate` —— `postinstall` 早于 `cp .env`，而生成不需要真库；`migrate` / `db seed` 仍会自己要求真实连接串（这条不对称是有意的，见 `prisma.config.ts`）。数据库不可达时接口直接失败，不使用 mock/SQLite 顶替。
 
-当前故事（1.2）已能点选可选座位锁座：成功后座位乐观置灰、409 显示「已被选择」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。锁 TTL=120s，**到期回收属 Story 1.3**，在 1.3 落地前过期锁不会自动回到可选（已知降级，见 `_bmad-output/implementation-artifacts/deferred-work.md`）。身份是前端 `localStorage` 的 `clientId`，不防伪造，1.5 的限购口径为「同一浏览器」。
+当前故事（1.2 + 1.3）已能点选可选座位锁座：成功后座位乐观置灰、409 显示「已被选择」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。锁 TTL=120s，到期后由进程内 1s 周期扫描器自动回收（`src/seat/lock-sweeper.ts`，ADR-2）：座位回到 `available`、账本置 `released_at`；座位已售或本就空闲时只清账本、不改座位状态。身份是前端 `localStorage` 的 `clientId`，不防伪造，1.5 的限购口径为「同一浏览器」。
 
-**1.3 落地前如何手工释放被锁的座位**（演示自救）：锁表只是账本、座位状态才是真相，两步都要写。先查要放的锁：
+**手工释放被锁的座位**（演示自救；正常情况下 1.3 的扫描器已自动处理）：锁表只是账本、座位状态才是真相，两步都要写。先查要放的锁：
 
 ```sql
 SELECT id, seat_id, show_id, holder_id, expires_at
@@ -125,15 +125,16 @@ cinema-seat/
 │       ├── epic-1-context.md        ✅ Epic 1 上下文
 │       ├── spec-1-1-seat-map-display.md ✅ Story 1.1 规格
 │       ├── spec-1-2-seat-lock-mutex.md  ✅ Story 1.2 规格（含评审三轮发现与决策）
+│       ├── spec-1-3-lock-timeout-release.md ✅ Story 1.3 规格（到期回收，实验 A · X 组）
 │       └── deferred-work.md         ✅ 已确认但不在当前故事范围内的事项
 ├── prisma/
 │   ├── schema.prisma        ✅ Show / Seat / Lock + SeatStatus 枚举、索引（偏唯一索引在迁移 SQL）
 │   ├── seed.ts              ✅ 确定性种子：1 场次 · 8×12=96 座（80/10/6）
-│   └── migrations/          ✅ 迁移 SQL（含 `UNIQUE (seat_id, show_id) WHERE released_at IS NULL`）
+│   └── migrations/          ✅ 迁移 SQL（偏唯一索引 `UNIQUE (seat_id, show_id) WHERE released_at IS NULL` + 到期扫描偏索引 `(expires_at) WHERE released_at IS NULL`）
 ├── src/                     ✅ 应用源码（模块化单体）
 │   ├── app.ts               # Express 装配：/health、座位域路由、404 与错误中间件
-│   ├── server.ts            # 启动与优雅关闭
-│   ├── seat/                # 座位域：seat-map.*、lock.*、seat-state.ts（状态机唯一入口）、params.ts
+│   ├── server.ts            # 启动与优雅关闭（先停回收扫描器，再关连接）
+│   ├── seat/                # 座位域：seat-map.*、lock.*、lock-sweeper.ts（1s 到期回收）、seat-state.ts（状态机唯一入口）、params.ts
 │   ├── shared/              # 跨域共享：config.ts、db.ts、errors.ts、identity.ts
 │   ├── order/               ⬜ Epic 2：下单、出票、支付回调
 │   ├── ops/                 ⬜ Epic 3：监控、强制回收/作废、对账
@@ -144,11 +145,12 @@ cinema-seat/
 │   └── src/                 # main.tsx、App.tsx（1s 轮询）、SeatMap.tsx、api.ts、client-id.ts、types.ts、seat-map.css
 ├── tests/
 │   ├── global-setup.ts      ✅ 真实库探测 + 缺失表（seat/show/lock）时补迁移（禁止 mock/SQLite 顶替）
-│   ├── config.test.ts       ✅ DATABASE_URL 运行时严格 + TTL=120 钉值（ADR-2）
+│   ├── config.test.ts       ✅ DATABASE_URL 运行时严格 + TTL=120 / 扫描周期=1s 钉值（ADR-2）
 │   ├── error-code-contract.test.ts ✅ web 与后端错误码键集双向相等（禁止手抄漂移）
 │   ├── seat-map.test.ts     ✅ 座位图接口与边界（supertest + Vitest）
 │   ├── lock.test.ts         ✅ 锁座 I/O 矩阵 + 非法跃迁 + 偏索引兜底 + P95
 │   ├── concurrency/lock-mutex.test.ts ✅ N=100 并发抢同座（NFR-1）
+│   ├── concurrency/lock-timeout.test.ts ✅ 到期回收 I/O 矩阵 + 1s 周期时效 + 重入保护（NFR-2）
 │   ├── seat-map.dom.test.tsx ✅ 三态 class 互斥与 CSS 契约（jsdom）
 │   ├── app-lock.dom.test.tsx ✅ 轮询可见性、锁座反馈、后台失败不弹错误条（jsdom）
 │   ├── client-id.test.ts    ✅ 前端 clientId 与后端校验形状同源

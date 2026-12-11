@@ -26,4 +26,10 @@ describe('config', () => {
     // 若这里也跟着漂移，那些用例会变成恒真。
     expect(config.lockTtlSeconds).toBe(120);
   });
+
+  it('回收扫描周期钉死在 ADR-2 的 1 秒（与 TTL 是两件事）', () => {
+    // NFR-2 的「到期点 + 一个扫描周期 ≤ 5s」按这个值成立；
+    // lock-timeout 用例拿它当上界，这里漂移会让那条时效断言一起放宽。
+    expect(config.lockSweepIntervalMs).toBe(1000);
+  });
 });

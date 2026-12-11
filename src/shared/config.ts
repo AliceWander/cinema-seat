@@ -37,4 +37,10 @@ export const config = {
    * 约束「TTL + 一个扫描周期 ≤ 5s」是 NFR-2 的回收指标，不是这个值的指标）。
    */
   lockTtlSeconds: 120,
+  /**
+   * 回收扫描周期（毫秒）：**与上面的 TTL 是两件事** —— TTL 决定「锁能活多久」，
+   * 这个值决定「到期后多久被扫到」。NFR-2 的「到期点 + 一个扫描周期内回到可选」
+   * 由它负责；ADR-2 定死 1s，不做环境变量可调。
+   */
+  lockSweepIntervalMs: 1000,
 } as const;

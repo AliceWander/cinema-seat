@@ -60,12 +60,12 @@ context: []
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `src/shared/config.ts` -- 新增 `lockSweepIntervalMs = 1000`（注释写明与 TTL 是两件事） -- ADR-2 / NFR-2
-- [ ] `src/seat/lock-sweeper.ts` -- `sweepExpiredLocks`：取一批到期锁（带 `seat.status`），逐条独立事务「账本条件更新 + 状态机」；`now` 默认 `new Date()` 以便测试注入 -- FR-3
-- [ ] `src/seat/lock-sweeper.ts` -- `startLockSweeper`：`setInterval(sweep, config.lockSweepIntervalMs)` + 重入标志 + 单条/整轮异常 warn -- NFR-2
-- [ ] `src/server.ts` -- 启动后拉起扫描器，`shutdown` 时先停扫描器再关连接 -- FR-3
-- [ ] `prisma/migrations/*_lock_expires_partial_index/migration.sql` -- 偏索引 `(expires_at) WHERE released_at IS NULL` -- FR-3 / NFR-2
-- [ ] `tests/concurrency/lock-timeout.test.ts` -- 覆盖 I/O 矩阵 7 行 + AC -- FR-3 / NFR-2
+- [x] `src/shared/config.ts` -- 新增 `lockSweepIntervalMs = 1000`（注释写明与 TTL 是两件事） -- ADR-2 / NFR-2
+- [x] `src/seat/lock-sweeper.ts` -- `sweepExpiredLocks`：取一批到期锁（带 `seat.status`），逐条独立事务「账本条件更新 + 状态机」；`now` 默认 `new Date()` 以便测试注入 -- FR-3
+- [x] `src/seat/lock-sweeper.ts` -- `startLockSweeper`：`setInterval(sweep, config.lockSweepIntervalMs)` + 重入标志 + 单条/整轮异常 warn -- NFR-2
+- [x] `src/server.ts` -- 启动后拉起扫描器，`shutdown` 时先停扫描器再关连接 -- FR-3
+- [x] `prisma/migrations/*_lock_expires_partial_index/migration.sql` -- 偏索引 `(expires_at) WHERE released_at IS NULL` -- FR-3 / NFR-2
+- [x] `tests/concurrency/lock-timeout.test.ts` -- 覆盖 I/O 矩阵 7 行 + AC -- FR-3 / NFR-2
 
 **Acceptance Criteria:**
 - Given 一把 TTL=120s 且 `expires_at` 已过的锁，when 扫描器跑一轮，then 座位在「到期点 + 一个扫描周期（1s）」内回到 `available`，端到端延迟 ≤5s（NFR-2）
@@ -74,6 +74,17 @@ context: []
 - And 回收不改变其他座位与其他有效锁
 
 ## Implementation Notes
+
+- **回收判据全在 DB**：每条到期锁一个独立事务 —— 先 `updateMany({ where: { id, releasedAt: null, expiresAt: { lte: now } } })`，影响 1 行才继续；座位 `locked` 时再经 `transitionSeat(tx, locked→available)`，返回 false 就抛内部 `ReleaseAborted` 回滚整条（不提交「账本已置位、座位没放」的半态），本轮记为 `skipped` 而不是错误。
+- **座位状态在批量读取时一次取齐**（`lock.findMany` + 一条 `seat.findMany ... id IN`），不逐条查；`null`（座位已删）按孤儿锁处理 —— 1.2 的 `lock` 没有外键，删场次不会级联删锁。
+- **到期判定只用注入的 `Date`**：`expires_at` 是 `TIMESTAMP(3)`，Prisma 按列类型绑定 UTC 值，不经 SQL `now()`，规避 deferred-work 第 3 条的 8 小时偏移。
+- **重入保护**是一个布尔标志 + `inFlightPromise`：`stopLockSweeper()` 会 await 在途那一轮，避免 `$disconnect()` 之后还有查询。标志只保证「一轮没跑完不起下一轮」，不作为座位互斥依据。
+- **可观测面**：`getLockSweeperStats()` 暴露 `rounds / skippedTicks / maxConcurrentRounds / running`。`maxConcurrentRounds` 恒为 1 是重入保护的可断言证据（删掉标志会变成 2）；3.1 做监控时可复用。
+- **单条事务预算 2s（maxWait 2s + timeout 2s）**，比锁座更紧：后台任务宁可本拍放弃、下一拍重试。实测 Prisma 的 `timeout` 不会取消已发出的查询，只会让该事务在查询返回后失败 —— 即一条被长事务占住的行会把本拍拖到行锁释放为止，但不会拖住下一拍（重入保护跳过）。
+- **时效断言不靠真实等待**：`sweepExpiredLocks({ now })` 注入时间覆盖矩阵前 9 行；只有「1s 周期」「重入」「整轮失败后恢复」三条真跑定时器，等待量级 1.5–4s，且用轮询 + 上下界断言（到期点后 ≤ 1s + 500ms 抖动，端到端 ≤ 5s）。夹具把 `expires_at` 直接摆到 ~1.2s 后，不写 `sleep(120000)`。
+- **并发取消的时序不用 `sleep` 猜**：先占住本轮第一条锁的行，再用 `pg_stat_activity`（`wait_event_type='Lock'` 且 `query` 是账本 UPDATE）等到扫描器真的卡在那条语句上，然后取消第二条并放行 —— 「读完到期集合、还没写到这一条」的窗口被钉死。
+- **单条失败用真库故障注入**：另一事务 `SELECT ... FOR UPDATE` 占住某条锁的行 2.5s > 2s 预算，该条以事务超时失败并整条回滚，同轮另一条照常回收；行锁释放后再扫一轮把它补上。
+- 未做（spec 明示顺延）：取消锁（1.4）、订单接管判定（Epic 2）、监控界面（3.1）、惰性释放。
 
 ## Spec Change Log
 
