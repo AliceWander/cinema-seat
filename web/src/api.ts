@@ -44,7 +44,8 @@ export const LOCAL_ERROR_CODE = 'UNKNOWN';
 /**
  * `ORDER_ALREADY_EXISTS` 的错误体**顶层**额外带的订单摘要（后端 `AppError.details` 展开成
  * `{ error, order }`）。其余错误体的形状仍是纯 `{ error }`，故这里只加一个可选字段。
- * 用途：刷新页面 / 重复提交后，前端靠它找回订单 id 并跳回支付页（2.6 的查询接口还没做）。
+ * 用途：刷新页面 / 重复提交后，前端靠它**立刻**找回订单 id 并跳回支付页 —— 2.6 的 `GET /api/orders`
+ * 也能查到，但要再一次往返、且订单被翻页挤出首页时还得翻，摘要省掉这一步。
  */
 export interface ErrorOrderSummary {
   id: number;

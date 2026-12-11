@@ -43,9 +43,11 @@ function hits(files: SourceFile[], pattern: RegExp): string[] {
 // Prisma 客户端的任何一种持有形式：全局单例、事务句柄、显式传入的 client。
 // 只匹配「拿模型去访问表」的调用，注释里提到 `prisma.seat.findMany` 不算。
 const SEAT_VIA_ORM = /(?:prisma|tx|client)\.seat\.[a-zA-Z]/;
+const SHOW_VIA_ORM = /(?:prisma|tx|client)\.show\.[a-zA-Z]/;
 const ORDER_TABLES_VIA_ORM = /(?:prisma|tx|client)\.(?:order|ticket)\.[a-zA-Z]/;
 // 裸 SQL 里对 seat 表的读写。`ORDER BY "seat"` 这类不会出现，故只认 FROM / JOIN / UPDATE / INSERT INTO。
 const SEAT_VIA_RAW_SQL = /(?:FROM|JOIN|UPDATE|INTO)\s+"seat"/i;
+const SHOW_VIA_RAW_SQL = /(?:FROM|JOIN|UPDATE|INTO)\s+"show"/i;
 
 describe('表所有权（AGENTS.md：禁止跨模块直接读写对方的表）', () => {
   it('订单域不通过 ORM 访问 seat 表 —— 要座位状态就问 `src/seat/seat-status.ts`', () => {
@@ -56,6 +58,23 @@ describe('表所有权（AGENTS.md：禁止跨模块直接读写对方的表）'
   it('座位域不通过 ORM 访问 order / ticket 表 —— 锁的回收与关单是两个域', () => {
     const found = hits(readModule('seat'), ORDER_TABLES_VIA_ORM);
     expect(found, `座位域直读了订单域的表：\n${found.join('\n')}`).toEqual([]);
+  });
+
+  it('订单域不通过 ORM 访问 show 表 —— 唯一例外是下单事务内取价', () => {
+    // `show` 归座位域（座位图与锁座都在那边读写它）。2.6 的订单/票列表要把「哪一场」写到票面上，
+    // 走的是座位域的 `readShowRefs`，不是自己 `prisma.show.findMany`。
+    // 唯一例外：`order.service.ts` 的下单事务里 `tx.show.findUnique` 取 `price_cents` ——
+    // 金额必须与插订单同一事务、同一快照定格（NFR-5），递 `tx` 到座位域反而把
+    // 「金额在哪个事务里定格」藏起来。多出第二处即红，届时必须重新论证。
+    const found = hits(readModule('order'), SHOW_VIA_ORM);
+
+    expect(found, `订单域多了一处 show 表直读：\n${found.join('\n')}`).toHaveLength(1);
+    expect(found[0]).toContain('src/order/order.service.ts');
+  });
+
+  it('订单域不通过裸 SQL 访问 show 表 —— 场次归座位域', () => {
+    const found = hits(readModule('order'), SHOW_VIA_RAW_SQL);
+    expect(found, `订单域用裸 SQL 读了 show 表：\n${found.join('\n')}`).toEqual([]);
   });
 
   it('订单域的裸 SQL 只有一处例外：下单路径的 FOR UPDATE 行锁读', () => {
