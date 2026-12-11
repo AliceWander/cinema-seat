@@ -104,7 +104,7 @@
   summary: 下单事务第 2 步的 `SELECT ... FROM "seat" WHERE id = ? FOR UPDATE` 被外部行锁挡住时，不受 Prisma 事务 `timeout` 中断 —— 请求可能远超「maxWait 3s + timeout 5s」的预算才返回。
   evidence: 与 1.3 第 4 轮评审登记的「请求路径上被行锁阻塞的语句同样不受 Prisma 事务 `timeout` 中断」是同一机制（当时实测：`timeout: 500` 时被行锁阻塞的语句在 2527ms 才返回，P2028 要到下一条语句才抛）。`createOrderFromLock` 的事务预算取 `maxWait 3s + timeout 5s`，但那只是「Prisma 不再发新语句」的上限，已经发出的 `FOR UPDATE` 会一直等到行锁释放；前端 `REQUEST_TIMEOUT_MS = 10_000` 先到时表现为「页面报超时，事务随后仍提交」，反过来也只会在下游超时，不会在 5s 处被取消。实测方式：另开一条连接执行 `BEGIN; SELECT id FROM "seat" WHERE id = <seatId> FOR UPDATE;` 并保持 >8s 不提交，同时 `POST /api/shows/:showId/seats/:seatId/orders`（该座位已由本人有效锁占用），记录请求耗时与最终状态码。处置备选与回收事务一致：在事务开头 `SELECT set_config('statement_timeout', '<ms>', true)` 给语句设上限（`src/seat/lock-sweeper.ts` 已有先例），但请求路径的阈值必须容忍正常的并发排队（`tests/concurrency/lock-mutex.test.ts` 有一条让外部事务持座位行 2.5s 的用例），需先定阈值再改。
 - source_spec: `_bmad-output/implementation-artifacts/spec-2-1-create-order-from-lock.md`（Story 2.5 之前的中途放弃路径）
-  status: open（Sprint 2 内由 2.5 消除；单独交付 2.1 时不演示中途放弃支付）
+  status: resolved（2.5 已落地：`src/order/order-sweeper.ts` 的 1s 关单扫描把 `pending` 且 `expires_at <= now` 的订单关掉并放出座位，出口恢复的证据见 `tests/concurrency/order-timeout.test.ts` 的「关闭后出口恢复」用例）
   summary: 「订单 `pending` + 锁已被接管」的座位在 2.5 落地前没有任何出口：观众不能取消（锁的 `released_at` 已置位、`locked → available` 属 2.4/2.5）、不能重下（409 `ORDER_ALREADY_EXISTS`）、1.3 的扫描器也扫不到（它只认 `released_at IS NULL`），300s 支付窗口过后座位仍停在 `locked`，直到有人手工改库。
   evidence: 2.1 的接管是「置位 `released_at` + 插 `pending` 订单」，座位刻意保持 `locked`（spec 的 Never：`locked → sold` 属 2.3、`locked → available` 属 2.4/2.5）。三条既有出口因此全部失效：`cancelLock` 的 WHERE 含 `released_at IS NULL`（0 行 → 409）；下单的判定链在账本 0 行后先补读到本人 `pending` 订单（409 带摘要）；`sweepExpiredLocks` 的查询条件是 `released_at IS NULL AND expires_at <= now`，接管后这条锁永久退出待回收集合，订单侧又还没有关单扫描（2.5）。这是**按设计的分阶段缺口**，不是缺陷：2.5 的关单扫描落地后，`pending` 订单到期 → 座位回 `available`，出口即恢复。在 2.5 之前演示时不要演示「下单后放弃支付」，观众会看到一个永远锁死、点不动的座位；要演示自救只能改库（把该订单置 `closed`、座位置 `available`）。
 
@@ -143,6 +143,6 @@
   evidence: 2.2 的冻结边界把「一座一票」定为全量唯一（不是偏索引），因为它要当超卖的最终闸；这同时意味着票是「一辈子一张」的账本。3.2 的作废要么删票行（丢历史），要么把唯一约束改成偏索引 `WHERE voided_at IS NULL`（要新迁移 + 新列）。2.2 不预判这个形状，只保证此刻的闸是真的（`tests/payment-callback.test.ts` 有 P2002 用例）。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-2-2-mock-payment-gateway.md`
-  status: open（2.5 的 spec 必须写成谓词）
+  status: resolved（2.5 的谓词就是 `status = 'pending' AND expires_at <= now`（`src/order/order-sweeper.ts` 的 `closeExpiredOrder`），「已支付但过窗」用例钉住 `paid` 不动、座位仍 `sold`、票 1 张）
   summary: 2.5 的关单扫描必须只扫 `status = 'pending'` 且已超窗的订单，否则会把「越过 300s 但已付」的订单关掉。
   evidence: 2.2 裁定「判定只认订单状态，不看 `expires_at`」：越窗但 2.5 还没关单时回调照样出票（用例「越过 300s 但订单仍 pending…先到者赢」）。若 2.5 按 `expires_at < now()` 无差别关单，就会把刚付完的 `paid` 订单改成 `closed`，等于「钱收了、座位放走」。扫描器与回调共用同一条 ADR-4 骨架（`FOR UPDATE` 订单行 → 见 `pending` 才动）时此风险自然消失，2.5 的 spec 应把它写成第一条边界。

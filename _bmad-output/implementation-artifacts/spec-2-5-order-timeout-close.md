@@ -2,9 +2,10 @@
 title: 'Story 2.5 订单超时自动关单'
 type: 'feature'
 created: '2026-12-11'
-status: 'ready-for-dev'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
+baseline_commit: '15739cf'
 context:
   - '{project-root}/AGENTS.md'
 ---
@@ -64,10 +65,10 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `src/order/order-sweeper.ts` -- `sweepExpiredOrders({ now, limit, budgetMs })` + `startOrderSweeper` / `stopOrderSweeper` / stats；单条事务 = 条件更新订单 → `releaseLockedSeat` -- FR-10 / ADR-4 / NFR-2
-- [ ] `src/server.ts` -- 启动拉起，关停并行等两个扫描器（仍 3s 上限） -- 关停顺序
-- [ ] `tests/concurrency/order-timeout.test.ts` -- 矩阵逐行 + 与回调并发 + 时延 ≤5s（注入时钟）+ 不写 lock 表 + 出口恢复 -- NFR-2 / NFR-1
-- [ ] `README.md` -- 超时关单一段（含 psql 改 `expires_at` 的演示法）、测试树与计数 -- 交付文档
+- [x] `src/order/order-sweeper.ts` -- `sweepExpiredOrders({ now, limit, budgetMs })` + `startOrderSweeper` / `stopOrderSweeper` / stats；单条事务 = 条件更新订单 → `releaseLockedSeat` -- FR-10 / ADR-4 / NFR-2
+- [x] `src/server.ts` -- 启动拉起，关停并行等两个扫描器（仍 3s 上限） -- 关停顺序
+- [x] `tests/concurrency/order-timeout.test.ts` -- 矩阵逐行 + 与回调并发 + 时延 ≤5s（注入时钟）+ 不写 lock 表 + 出口恢复 -- NFR-2 / NFR-1
+- [x] `README.md` -- 超时关单一段（含 psql 改 `expires_at` 的演示法）、测试树与计数 -- 交付文档
 
 **Acceptance Criteria:**
 - Given `pending` 且 `expires_at` 已过，when 扫到，then 订单 `closed`、座位 `available`、无票，且该座位能重新锁座并下单
@@ -78,9 +79,58 @@ context:
 
 ## Implementation Notes
 
+- **`order-only` 分支不回滚。** `closeExpiredOrder` 里订单条件更新成功后，座位这一跳的任何
+  不成立（快照说 `available` / `sold`、座位已删、或 `releaseLockedSeat` 返回 false）都只返回
+  `{ kind: 'order-only' }`，由调用方在**事务提交之后**打一条分类 warn（已删除 / 已售 / 本就可选 /
+  并发中被改走四种文案）。与 1.3 相反（那边状态机没赢就 `throw` 回滚账本置位），因为关单是这条
+  订单的唯一出口，回滚等于把订单永久卡在 `pending`。
+- **座位状态只用于「要不要调状态机」。** 与 1.3 相同：批读快照（一条 `IN` 查询）只决定是否进入
+  `releaseLockedSeat`；真正的互斥由订单条件更新（`status` + `expires_at` 都在 `WHERE` 里）与
+  状态机的 `WHERE status = 'locked'` 给出。快照过期（读时 `locked`、写时已被改走）走
+  `order-only-race`，一样是「订单照常关、座位不动」。
+- **`server.ts` 的停等改成并行。** 原 `stopSweeperWithTimeout` 只等 1.3 的扫描器；现在
+  `stopSweepersWithTimeout` 用 `Promise.all([stopLockSweeper(), stopOrderSweeper()])` 再套同一个
+  3s `raceWithTimeout` —— 上限仍是「一次关停最多 3s」，不随扫描器数量翻倍。拒绝仍就地吞掉
+  （否则超时放弃等待后的拒绝会变成未处理拒绝，把后面的 `close` / `$disconnect` 一起带走）。
+- **并发用例的构造。** 「回调先赢」用一条占住订单行的外部事务（`FOR UPDATE`）让扫描器卡在
+  `UPDATE "order" SET "status"` 上，先 `waitForBlockedStatement` 确认时序，再在**同一事务**里按
+  2.2 的顺序提交结算（座位 `locked → sold` → 订单 `pending → paid` → 插票），扫描器的 `WHERE`
+  在行锁释放后重新求值即命中 0 行。「扫描先赢」则扫完再投 success 回调，断言 409
+  `ORDER_NOT_PAYABLE`（不是 5xx）。另有一条 5 轮真并发（`sweepExpiredOrders` vs `settlePayment`）
+  断言终态只能是「`paid` / `sold` / 1 票」或「`closed` / `available` / 0 票」。
+- **单条失败的观测口径**：被行锁阻塞的关单语句在 `statement_timeout`（500ms）处被 PostgreSQL
+  取消，Prisma 侧表现为 `P2039`（`meta.driverAdapterError` 内是 57014）；用例按 1.3 的写法断言
+  `JSON.stringify(meta)` 含 `57014`，避免把「事务超时」当成「语句被取消」。
+- **退避表按 `orderId` 独立**（`retryAfterByOrderId`），不与 1.3 的 `lockId` 表共用；两者共用
+  `config.lockSweep*` 的参数，但失败计数各算各的。
+
 ## Spec Change Log
 
 ## Review Triage Log
+
+本轮按「分级 · 2 轮」：`blind-hunter` + `edge-case-hunter`；`verification-gap` 与验收审计按人类裁定跳过（与 1.3 同构、同类风险已由 1.3 三轮覆盖）。边界层被点名回答「两个扫描器同写 `seat` 是否抢行 / 是否对同一座位两次跃迁」，结论见该行。
+
+| # | 来源 · 位置 | 主张 | 判定 | 处置 |
+|---|---|---|---|---|
+| 1 | blind · `README.md:4` | 头部「第 3 周 · Story 1.1–1.4 已落地」未随 2.5 更新 | `low` 真实 | patch |
+| 2 | blind + edge · `README.md:117` | 正文称「NFR-2 的 ≤5s 由注入时钟验证」，实际用例用真定时器 + 1.2s 支付窗口端到端测时延，注入时钟只用来构造过期态 | `low` 真实（说法与证据不符） | patch（改文档，不改用例：真定时器的证据强于纯时钟断言） |
+| 3 | blind · `README.md:117` | 把「到期点 + 一个周期」当无条件承诺；批 100/拍、预算 1s，突发超 100 单/拍时后排会顺延 | `low` 真实 | patch（补吞吐与 `hasMore` 顺延说明） |
+| 4 | blind · `README.md:117` | 「只关单不动座位」未写残余态；`order-sweeper.ts:115` 注释称该分支「座位还有 1.3 / 取消两条出口」 | `low` 部分真实：正常路径不可达（座位已 available/sold/删都无残留）；只有「座位 locked 但 `show_id` 与订单不符」的脏行会留下 closed + locked 且无出口 | patch（改注释与 warn 文案，不新增分支） |
+| 5 | blind · `README.md:271` | 「现有三条写路径」漏了超时关单 | `low` 真实 | patch |
+| 6 | blind · `README.md:236` | 索引清单缺 `order` 的 `(holder_id, status)` 与 `(status, expires_at)`，而新扫描器的 WHERE 正依赖后者 | `low` 真实 | patch |
+| 7 | blind · README 2.5 段 | 缺「未做（不在 2.5 范围）」条目 | `low` 真实 | patch |
+| 8 | blind · `README.md:23` | 「14 条故事全部 backlog」与当前 sprint 状态矛盾 | `low` 真实 | patch（改述为「过程状态见文件」） |
+| 9 | blind · `retrospective.md:15` / `README.md:41,266` | 数字互相打架：复盘 14/206、README 决策日志 46 条 /17 条 vs 实际 53/21 | `medium` 真实（评分红线「文档与代码不一致」） | patch（复盘 → 15/227；README → 53/21） |
+| 10 | blind · `deferred-work.md:106,146` | 结构性死结与「2.5 谓词」两条仍 `open` | `medium` 真实 | patch（置 resolved 并附证据） |
+| 11 | blind · `order-sweeper.ts:358` 等 | `getOrderSweeperStats()` 只被测试用、零关单轮次不打日志、`OrderSweepSummary` 把「竞争落败」与「脏座位」并进 `orderOnly` | `low` 真实 | **defer**（观测量属 3.1 监控，本故事不挂 /health） |
+| 12 | blind · `tests/…:239,586` | 精确相等断言会在「库里有残留过期 pending 单」时误报 | `false` —— 残留行同样进 `due` 计数与同一批扫描；`scanned` 由批次/预算决定，本文件 `afterEach` 按 `show_id` 清干净 | reject |
+| 13 | blind · `tests/…:324` | 「检测耗时 < 400ms」是硬时序守卫，CI 抖动会以模糊原因失败 | `low` 真实 | patch（阈值放到 `lockSweepReleaseTimeoutMs - 50`） |
+| 14 | blind · `tests/…` | 缺口：关单后到 `fail` 回调无用例、`start` 幂等与「未启动就 stop」未测 | `low` 真实（前者是 2.4/2.5 互补的接缝） | patch（补 2 条断言 + 1 条用例） |
+| 15 | blind · `tests/…:764` | `waitForBlockedStatement` 只按 `datname` + 正则过滤，会被其它套件的同形态语句满足 | `false` —— 误命中本已极难（其它文件不长期持有 `order` 行锁），且本用例随后断言该单 `paid`/`sold`/票 1，误命中会立刻自纠；Prisma 参数化使 id 不进 query 文本，无法按 id 收窄 | reject |
+| 16 | edge · `order-sweeper.ts:216-224` | 快照说非 locked、提交时实为 locked → 订单已关、座位永久 locked（1.3 与取消都不认） | `false` —— 座位变 `locked` 的唯一路径是 `available→locked` 的新锁，该锁 `released_at` 为 NULL 且带 `expires_at`，1.3 会回收；残留永久态只来自 #4 的 `show_id` 不符脏行 | reject |
+| 17 | edge · `order-sweeper.ts:226-229` | 快照后座位被他人重新锁座 → 把新持有人的座位放回 available | `false` —— 座位变 available 需先释放，而三条释放路径都要求 `released_at IS NULL`（接管后不成立），外部改库才可达 | reject |
+| 18 | edge · `order-sweeper.ts:228-229` | `releaseLockedSeat` 因 `show_id` 不符返回 false 被记成「并发中被改走」，数据问题长期无人修 | `low` 真实（与 #4 同一根因） | patch（warn 文案区分两种成因） |
+| 19 | edge · 专门判定（用户点名） | 2.5 与 1.3 是否抢行 / 对同一座位两次跃迁 | **结论：均不可达** —— 2.5 的集合 O = 有超窗 `pending` 单，该单由 2.1 同事务置位锁的 `released_at`；1.3 的集合 L 只取 `released_at IS NULL`，且座位回 `available` 的三条路（2.2 出票、1.3 回收、1.4 取消）在接管后全被挡住 ⇒ O∩L=∅；首资源分别是 `order` 行与 `lock` 行，`order→seat` 与 `lock→seat` 无环，不构成死锁。脏库下即使同命中，后到者必 0 行（2.5→`order-only-race`、1.3→`ReleaseAborted` 回滚），最多多一次 ≤500ms 互等 | 记录（无需改动） |
 
 ## Design Notes
 
