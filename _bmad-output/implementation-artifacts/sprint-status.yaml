@@ -59,8 +59,8 @@ development_status:
   2-6-order-ticket-query: done      # GET /api/orders + GET /api/tickets（只读、身份过滤进 WHERE、分页上限 100）+ tests/query.test.ts（20 例）
   epic-2-retrospective: optional
 
-  epic-3: backlog
-  3-1-lock-monitoring: backlog   # spec 草案待批（四处决策：运营令牌 / ops 域落点 / /health 503 语义 / 有无 UI，见 spec-3-1）
+  epic-3: in-progress
+  3-1-lock-monitoring: in-progress   # 2026-12-12 人方批准 spec（四决策 A/A/A/A），进实现
   3-2-force-release-void: backlog
   3-3-reconciliation-alert: backlog
   epic-3-retrospective: optional

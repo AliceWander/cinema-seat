@@ -2,16 +2,17 @@
 title: 'Story 3.1 锁座实时监控（持锁列表 + /health 聚合健康）'
 type: 'feature'
 created: '2026-12-12'
-status: 'draft'
+status: 'approved'
 route: 'dispatch'
 review_loop_iteration: 0
-baseline_commit: 'ffd68e3'
+baseline_commit: '8644da4'
 context:
   - '{project-root}/AGENTS.md'
 ---
 
-> **状态：draft，四处待批决策见下文，批准前不实现。**
-> 冻结块在人方批准后锁定，改动按 `AGENTS.md`「规格冻结块的处理顺序」与 D-057 处理。
+> **2026-12-12 人方批准：四处决策全按推荐执行（A 静态令牌 / A 新 `src/ops/` 域 / A `/health` 503 / A 只交付 API），两个 Open Question 采纳草案默认（`OPERATOR_TOKEN` 缺失即 fail-fast、不加演示开关）。**
+> 冻结块自此锁定，改动只能按 `AGENTS.md` 的「规格冻结块的处理顺序」与 `decision-log.md` D-057 处理
+> —— 在 `## Spec Change Log` 写建议 + 待确认，原文一字不动。
 
 <frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
 
@@ -62,9 +63,10 @@ context:
 
 </frozen-after-approval>
 
-## 待批决策（四处）
+## 决策记录（四处，2026-12-12 人方已按推荐批准）
 
-> 批准后进实现，随后跑 1 轮评审（盲审 / 边界 / 验证缺口，按 2-2b 的口径收尾）。
+> 批准结论：**1=A / 2=A / 3=A / 4=A**。下表保留批准时的选项对比，供实现与评审回看取舍。
+> 下一步：进实现，随后跑 1 轮评审（盲审 / 边界 / 验证缺口，按 2-2b 的口径收尾）。
 
 ### 决策 1：运营身份怎么做
 
@@ -119,7 +121,9 @@ context:
 - `tests/module-boundary.test.ts` — 新增两条：seat / order 不 import ops；ops 不通过 ORM 直接碰表（与既有契约同一手法）。
 - **反向验证计划**：① 删掉 health 的 `staleExpiredLocks > 0` 判据 → 对应用例红；② 令牌比对改宽松（前缀匹配）→ 403 用例红；③ 注入 ops 跨域 import → 边界契约红。均真跑后回退。
 
-## Open Questions
+## Open Questions（两个均已于 2026-12-12 按草案默认关闭）
+
+**裁定：Q1 取 fail-fast；Q2 确认不加演示开关，degraded 演示走测试注入。** 理由与草案一致：静默全 403 会让故障看起来像令牌配错；为演示加开关与 2.2b「不做演示环境变量」同纪律。
 
 1. env `OPERATOR_TOKEN` 未配置时 fail-fast 还是生成随机令牌只打日志？草案按 **fail-fast**（启动即报，与 DATABASE_URL 同款）。若你希望「没配也能起、只是 ops 接口全 403」，改 resolve 逻辑一行的事，但「静默全 403」会让故障看起来像令牌配错，偏向难排查的方向。
 2. 演示 degraded 的具体脚本（真机）：目前想定「临时把某锁 `expires_at` 手工改到过去 + 不停 sweeper 观察它 1s 内被回收 → 列表与 health 恢复 ok；停 sweeper 才看到 degraded」。若你想要更顺的演示路径再议。
