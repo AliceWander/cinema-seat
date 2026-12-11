@@ -2,7 +2,7 @@
 title: 'Story 3.1 锁座实时监控（持锁列表 + /health 聚合健康）'
 type: 'feature'
 created: '2026-12-12'
-status: 'ready-for-dev'
+status: 'draft' # 冻结块已由人方批准；本状态仅表示 Tasks & Acceptance / Code Map 待 step-02 补齐
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: '8644da4'
