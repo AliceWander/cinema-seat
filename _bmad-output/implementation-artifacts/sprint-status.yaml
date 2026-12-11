@@ -60,7 +60,7 @@ development_status:
   epic-2-retrospective: optional
 
   epic-3: backlog
-  3-1-lock-monitoring: backlog
+  3-1-lock-monitoring: backlog   # spec 草案待批（四处决策：运营令牌 / ops 域落点 / /health 503 语义 / 有无 UI，见 spec-3-1）
   3-2-force-release-void: backlog
   3-3-reconciliation-alert: backlog
   epic-3-retrospective: optional
