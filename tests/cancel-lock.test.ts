@@ -71,11 +71,12 @@ async function statusOf(targetSeatId: number) {
 }
 
 beforeAll(async () => {
+  // 开场时间取远期固定值：种子数据曾因「写死近期日期」变成时间炸弹，这里同样不用相对时间。
   const show = await prisma.show.create({
     data: {
       title: '测试场次 · 取消锁矩阵',
       screen: '测试厅',
-      startsAt: new Date('2027-09-01T02:00:00.000Z'),
+      startsAt: new Date('2099-12-31T02:00:00.000Z'),
     },
   });
   showId = show.id;
@@ -84,7 +85,7 @@ beforeAll(async () => {
     data: {
       title: '测试场次 · 取消锁的另一场',
       screen: '测试厅',
-      startsAt: new Date('2027-09-01T05:00:00.000Z'),
+      startsAt: new Date('2099-12-31T05:00:00.000Z'),
     },
   });
   otherShowId = other.id;
@@ -109,7 +110,9 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
     const seatId = await makeSeat(id);
     expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
 
+    const sentAt = Date.now();
     const response = await deleteLock(id, seatId, CLIENT_A);
+    const respondedAt = Date.now();
 
     expect(response.status).toBe(200);
     const body = response.body as { seat: { id: number; status: string } };
@@ -123,6 +126,16 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
     expect(await activeLockOf(seatId)).toHaveLength(0);
     expect(await prisma.lock.count({ where: { seatId } })).toBe(1);
     expect(await statusOf(seatId)).toBe('available');
+
+    // 释放时间必须落在本次请求的窗口内（响应体不含 releasedAt，故校验账本里的写入值）：
+    // 写成库时钟、写成过期时间、或写成常量都会掉出这个窗口。
+    const stored = await prisma.lock.findFirst({
+      where: { seatId },
+      select: { releasedAt: true },
+    });
+    const releasedAt = stored?.releasedAt?.getTime() ?? Number.NaN;
+    expect(releasedAt).toBeGreaterThanOrEqual(sentAt);
+    expect(releasedAt).toBeLessThanOrEqual(respondedAt);
 
     // 前端轮询读的座位图必须同步看到它变回可选。
     const seatMap = await request(app).get(`/api/shows/${id}/seats`);
@@ -263,6 +276,24 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
     expect(await statusOf(foreignSeatId)).toBe('locked');
   });
 
+  it('场次不存在时返回 404 SHOW_NOT_FOUND（与 GET 座位图同一语义）', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    const missingShowId = 2_147_483_646;
+
+    const response = await deleteLock(missingShowId, seatId, CLIENT_A);
+
+    expect(response.status).toBe(404);
+    expect(response.body).toMatchObject({ error: { code: 'SHOW_NOT_FOUND' } });
+
+    // 与 GET 的口径一致：同一个不存在的场次，两个方法报同一个码。
+    const seatMap = await request(app).get(`/api/shows/${missingShowId}/seats`);
+    expect(seatMap.status).toBe(404);
+    expect(seatMap.body).toMatchObject({ error: { code: 'SHOW_NOT_FOUND' } });
+  });
+
   it('座位不存在返回 404 SEAT_NOT_FOUND', async () => {
     const id = showId;
     if (id === null) throw new Error('测试夹具未就绪');
@@ -355,10 +386,8 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
       expect(active[0]?.id).toBe((locked.body as { lock: { id: number } }).lock.id);
     }
 
-    // 至少一方推进：A 放开或 B 抢到，总有一方不是「什么都没变」。
-    expect(cancelled.status === 200 || locked.status === 201).toBe(true);
-
-    // 任何分支下都不允许出现「座位 locked 却无有效锁」或「座位 available 却挂着有效锁」。
+    // 不断言「至少一方推进」：A 撞死锁回滚、B 又撞上仍 locked 的座位时，两方都是 409，
+    // 这在语义上完全成立（座位没变、无人受损）。可判定的是「终态自洽」与「A 失败时锁仍归 A」。
     const finalActive = await activeLockOf(seatId);
     expect(finalActive.length).toBe((await statusOf(seatId)) === 'locked' ? 1 : 0);
   });
@@ -385,14 +414,18 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
 
     for (const conflict of conflicts) {
       const spy = vi.spyOn(prisma, '$transaction').mockRejectedValueOnce(conflict as never);
+      const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       try {
         const response = await deleteLock(id, seatId, CLIENT_A);
 
         expect(response.status, String((conflict as Error).message)).toBe(409);
         expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
         expect(response.body.error.message).toMatch(/重试/);
+        // 原始错误不能被吞掉：至少留下一条含原始 code 的日志。
+        expect(warned).toHaveBeenCalled();
       } finally {
         spy.mockRestore();
+        warned.mockRestore();
       }
     }
 
@@ -400,7 +433,37 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
     expect((await activeLockOf(seatId))[0]?.holderId).toBe(CLIENT_A);
   });
 
-  it('座位 available 却挂着他人有效锁：不算「解别人的锁」，返回 409「未被锁定」且不动那条锁', async () => {
+  it('不认识的非 Prisma 异常不被当成冲突：仍是 500 INTERNAL_ERROR', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
+
+    const spy = vi.spyOn(prisma, '$transaction').mockRejectedValueOnce(
+      new Error('boom: something else broke') as never,
+    );
+    // 500 会走 app 的 console.error，这里不关心日志噪音。
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      const response = await deleteLock(id, seatId, CLIENT_A);
+
+      expect(response.status).toBe(500);
+      expect(response.body).toMatchObject({ error: { code: 'INTERNAL_ERROR' } });
+      // 内部细节不外泄。
+      expect(JSON.stringify(response.body)).not.toContain('boom');
+    } finally {
+      spy.mockRestore();
+      logged.mockRestore();
+    }
+
+    // 500 之下事务未提交，锁与座位保持原样。
+    expect((await activeLockOf(seatId))[0]?.holderId).toBe(CLIENT_A);
+    expect(await statusOf(seatId)).toBe('locked');
+  });
+
+  it('座位 available 却挂着他人有效锁：403 优先（硬规则），且不动那条锁', async () => {
     const id = showId;
     if (id === null) throw new Error('测试夹具未就绪');
 
@@ -417,11 +480,9 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
 
     const response = await deleteLock(id, seatId, CLIENT_A);
 
-    // 判定口径是座位状态优先：座位本来就没锁住，不存在「解别人的锁」这回事，
-    // 403 只用于「座位确实锁着、但锁不在你名下」。
-    expect(response.status).toBe(409);
-    expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
-    expect(response.body.error.message).toMatch(/未被锁定/);
+    // 需求唯一的硬规则是「解别人的锁直接 403」，它优先于任何 409 文案。
+    expect(response.status).toBe(403);
+    expect(response.body).toMatchObject({ error: { code: 'NOT_LOCK_HOLDER' } });
 
     const locks = await activeLockOf(seatId);
     expect(locks).toHaveLength(1);

@@ -21,13 +21,13 @@ export interface ErrorBody {
   };
 }
 
-/** 业务错误的唯一载体：code 是稳定契约，message 面向人。 */
+/** 业务错误的唯一载体：code 是稳定契约，message 面向人；cause 保留被包装的原始异常（不发给客户端）。 */
 export class AppError extends Error {
   readonly code: ErrorCode;
   readonly status: number;
 
-  constructor(code: ErrorCode, status: number, message: string) {
-    super(message);
+  constructor(code: ErrorCode, status: number, message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
     this.name = 'AppError';
     this.code = code;
     this.status = status;
@@ -85,11 +85,16 @@ export function seatNotCancellable(failedStatus: 'available' | 'locked' | 'sold'
 }
 
 /**
- * 事务级并发冲突（Prisma P2034 / PostgreSQL 40P01 死锁）：可重试，不是服务端故障。
- * 映射为 409 而不是让它以 500 暴露 —— 观众重试一次即可。
+ * 事务级并发冲突（Prisma P2034 / P2028 / P2024、PostgreSQL 40P01 死锁）：可重试，不是服务端故障。
+ * 映射为 409 而不是让它以 500 暴露 —— 观众重试一次即可。原始错误挂在 cause 上，便于线上追查。
  */
-export function concurrentConflict(): AppError {
-  return new AppError(ErrorCodes.SEAT_NOT_AVAILABLE, 409, '操作与并发请求冲突，请稍后重试');
+export function concurrentConflict(cause?: unknown): AppError {
+  return new AppError(
+    ErrorCodes.SEAT_NOT_AVAILABLE,
+    409,
+    '操作与并发请求冲突，请稍后重试',
+    cause,
+  );
 }
 
 export function internalError(): AppError {
