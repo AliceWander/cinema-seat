@@ -4,7 +4,7 @@ type: 'feature'
 created: '2026-12-12'
 status: 'in-review'
 route: 'dispatch'
-review_loop_iteration: 0
+review_loop_iteration: 1
 baseline_commit: '9b5c2ff'
 context:
   - '{project-root}/AGENTS.md'
@@ -105,12 +105,12 @@ context:
 
 ## Code Map
 
-- `web/src/App.tsx` — 支付态状态机（`payState: idle | pending | paid | closed`）、`handleStartPayment` / `handlePay(result)`、刷新后的 bootstrap、把 `clientId` 传给所有请求。
+- `web/src/App.tsx` — 支付态状态机（`payState: PayPanelState | null`，`phase` 独立于 `order.status`）、`openOrderPanel` / `handleOrder` / `handlePaySeat` / `handlePay(result)`、刷新后的 bootstrap、窗口到期后的关单轮询、把 `clientId` 传给所有请求。
 - `web/src/PaymentPanel.tsx` — **新建**：三态渲染 + 倒计时 + 三个按钮（success / fail / timeout）+ 禁用态；纯展示，不发请求（回调交给 `App`，便于 DOM 测试单独渲染）。
-- `web/src/SeatMap.tsx` — 选中自己已锁的座位时，父级渲染「去支付」；座位格本身**不加**入口（`mine` 与 `pending` 的取舍在面板里做）。
+- `web/src/SeatMap.tsx` — 锁座成功后父级渲染「A3 已锁定 · 去支付」操作条；座位格新增 `onPay` 入口（只对 `pending=true` 的格可点，`is-pending` 附加类）—— 实现与原意图不同，理由见 `## Spec Change Log` 第二条。
 - `web/src/api.ts` — 新增 `createOrder` / `payWithMockGateway` / `fetchOrders`（`fetchTickets` 本故事无消费者，未加，见 Implementation Notes）；`API_ERROR_CODES` 已含本故事用到的全部码，**不新增**。
 - `web/src/types.ts` — 新增 `OrderStatus`、`OrderItem`（按 2.6 的 `OrderListItemView` 抄字段）、`TicketItem`。
-- `src/order/query.service.ts` — 新增只读 `findPendingSeatIds(showId, holderId): Promise<Set<number>>`：`holder_id = ? AND show_id = ? AND status = 'pending' AND expires_at > 应用时钟`（走 `order_holder_id_status_idx`）。
+- `src/order/query.service.ts` — 新增只读 `findPendingSeatIds(showId, holderId): Promise<Set<number>>`：`holder_id = ? AND show_id = ? AND status = 'pending'`，**不滤 `expires_at`**（理由见 `## Spec Change Log` 第一条；走 `order_holder_id_status_idx`）。
 - `src/seat/seat-map.routes.ts` — 改工厂函数 `createSeatMapRouter({ findPendingSeatIds })`：先取集合，再调用 `getSeatMap(showId, holderId, pendingSeatIds)`。
 - `src/seat/seat-map.service.ts` — `SeatView` 加 `pending: boolean`；`getSeatMap` 增加一个**纯值参数** `pendingSeatIds?: ReadonlySet<number>`（只收 id 集合，不收订单对象，座位域不认识订单语义），缺省为空集 → `pending` 全 false。排序与 DTO 组装仍在这一处，路由不重写 DTO。
 - `src/app.ts` — 装配：`createSeatMapRouter({ findPendingSeatIds })`，实现绑定订单域。
@@ -164,6 +164,25 @@ context:
   ② 在关单轮询里加一段「本地时钟到点就 `setPayState(phase:'closed')`」→
   「窗口已过但服务端迟迟不关单」变红，撤掉后复绿 —— 这条钉住「前端不得自行判定已关闭」。
 
+**评审轮补充（2026-12-12，round 1）。** 10 条 patch、2 条 defer、4 条 false，逐条见 `## Review Triage Log`。
+代码侧改了四处：
+
+- **网络异常不再说「支付失败」**：`requestJson` 的 fetch 抛错（非 `ApiError`）时文案改为
+  「网络异常，支付结果未知，请刷新页面确认订单状态」——请求可能已到后端并完成结算，
+  断言失败就是撒谎。三条已知错误码（404 / 409 相斥 / 409 冲突）的措辞不变。
+- **关闭成因改由后端时间戳判**：新增 `closedReasonOf(order)`，`closed_at < expires_at` → `fail`，
+  否则 → `timeout`。原实现按「当前这次点的是不是 timeout」猜，另一标签页点「失败」时这一侧会
+  显示「支付超时」。
+- **409 摘要缺失的文案按冻结矩阵对齐**：改为「`A3` 已有订单，请刷新页面」。
+- **依赖方向补了静态契约**：`tests/module-boundary.test.ts` 新增「座位域不 import 订单域」
+  （原先那条只拦 ORM 碰表，一行 `import { findPendingSeatIds } from '../order/...'` 完全拦不住，
+  而代码注释与 `deferred-work` 都声称「照旧能拦住」——这是本轮最值得记的一条）。
+
+**测试数复评：285 → 290**（`app-pay.dom` 14 → 18、`module-boundary` 5 → 6）。
+**新增三条反向验证**：注入跨域 import → 边界契约红；删掉轮询上限分支 → 上限用例红
+（`Unable to find … role "alert"`）；把 `closedReasonOf` 强制返回 `'timeout'` → 成因用例红
+（`expected '支付超时…' to be null`）。三条均回退后复绿。
+
 ## Spec Change Log
 
 > 按 `AGENTS.md`「规格冻结块的处理顺序」：以下两处是**建议文本 + 待确认**，冻结块原文一字未动。
@@ -184,7 +203,29 @@ context:
 
 ## Review Triage Log
 
-（待评审轮次后填。）
+### Round 1（2026-12-12）· 盲审 / 边界 / 验证缺口三路
+
+16 条规范化结论：**10 patch、2 defer、4 false**。判定口径：`intent_gap` 改规格、`bad_spec` 改规格并回填、
+`patch` 直接改代码、`defer` 进 `deferred-work.md`。
+
+| # | 路 | 发现 | 判定 | 处置 |
+|---|---|---|---|---|
+| 1 | 盲审 | `Verification` 的手动检查写「刷新页面仍能看到这张票（`GET /api/tickets`）」，但 `fetchTickets` 从未实现、刷新只恢复 `pending` —— 这条检查**做不出来** | patch（high，红线：文档与代码不一致） | 改写为「已支付的订单刷新后不再弹面板」，并说明原因 |
+| 2 | 验证缺口 | `module-boundary.test.ts` 只拦「ORM 碰对方的表」；一行 `import { findPendingSeatIds } from '../order/...'` 完全拦不住，而 `seat-map.routes.ts` 注释、`deferred-work`、本 spec 的 Always 都声称「照旧能拦住」 | patch（high） | 新增静态契约「座位域不 import 订单域」；**反向验证**：注入该 import → 红 |
+| 3 | 边界 | 轮询「上限 30 拍后停手并提示手动刷新」是矩阵里明文要求的一行，**零用例**；「窗口已过」那条只验证了不谎称关闭 | patch | 新增用例（`neverClose` 让扫描器停摆，推进 31 拍后断言提示出现且列表请求数不再增长）；**反向验证**：删掉上限分支 → 红 |
+| 4 | 边界 | 轮询读到 `closed` 时 `closedReason: current.closedReason ?? 'timeout'` —— 只要不是本面板点 timeout 关的，一律归因超时。另一标签页点「失败」时这里会说「支付超时」 | patch（medium） | 新增 `closedReasonOf(order)`：`closed_at < expires_at` → `fail`，否则 `timeout`（两个值都来自后端）；新增用例；**反向验证**：强制返回 `'timeout'` → 红 |
+| 5 | 盲审 | `handlePay` 的 else 分支把**网络中断 / 请求超时**也写成「支付失败：…」，而请求可能已到达后端并出票 | patch（medium） | 非 `ApiError` 单独分支：「网络异常，支付结果未知，请刷新页面确认订单状态」；新增用例（`payThrows`） |
+| 6 | 边界 | 409 `ORDER_ALREADY_EXISTS` 但错误体无摘要（P2002 兜底）这条分支既没用例，文案也没按矩阵（矩阵写「该座位已有订单，请刷新」） | patch | 文案改为「`A3` 已有订单，请刷新页面」；新增用例断言提示且不开面板 |
+| 7 | 盲审 | Code Map 写 `findPendingSeatIds` 带 `expires_at > 应用时钟`，实现不滤 —— 且这条与本 spec 的 Spec Change Log 第一条自相矛盾 | patch（文档） | 改 Code Map 并与变更记录互链 |
+| 8 | 盲审 | Code Map 写「座位格本身**不加**入口」，实现给 `SeatMap` 加了 `onPay` | patch（文档） | 改 Code Map，指向 Spec Change Log 第二条 |
+| 9 | 盲审 | Code Map 的函数名 `handleStartPayment` 不存在（实际是 `openOrderPanel` / `handleOrder`） | patch（文档） | 改 Code Map |
+| 10 | 盲审 | `Verification` 手动检查里有一行「`mkdir` 级联：两个标签页…」——乱码，不是「双标签页」 | patch（文档） | 改为「双标签页」并写清 201/409 的预期 |
+| 11 | 边界 | 支付面板开着时切场次：面板仍是上一场的订单，座位图已换场，`paid` 文案「座位图上这一格已变为已售」指向不存在的格 | defer | 属交互设计取舍，本故事 AC 未覆盖；记入 `deferred-work.md`，与「我的票」列表页一并考虑 |
+| 12 | 边界 | AC「双标签页一个完成支付」只有 DOM 替身用例，没有真实后端并发用例 | defer | 真实并发由 `tests/concurrency/order-timeout.test.ts` 的交叉故事用例承担（网关 timeout → 关单 → 座位可重锁）；双标签页的**同座位下单**由 2.1 的 409 摘要路径覆盖，重复建设不划算 |
+| 13 | 盲审 | `phase='paid'` 且 `ticketId=null`（摘要恢复 / 轮询发现他处已付）时文案是「已出票。」没有票号 | false | 「已出票」是事实（`paid` 必然已有票），缺的只是号；2.6 无详情接口、本故事不做票列表，编一个号比留白更糟。已在 Open Questions 3 记录 |
+| 14 | 边界 | 点 `pending` 座位时只发只读 `GET`，没禁用座位图，可重复点 | false | 每次都是无副作用读；禁用反而让整张图闪，与 1.2 的「只禁被点的那个」纪律冲突 |
+| 15 | 验证缺口 | `findPendingSeatIds` 的 `show_id` 过滤没有专门用例（同 holder 在别场有 pending 单） | false | `seat.id` 全局唯一，构造不出「同一 id 跨场次」；该过滤是防御性条件，测不出差异即说明不可测，不写假用例 |
+| 16 | 验证缺口 | AC「他人订单 404 不泄漏存在性」在本 story 只有 DOM 替身 | false | 真实后端同码已由 2.2 的回调/网关用例覆盖（`payment-callback.test.ts` 的 404 断言），本条不新增 |
 
 ## Design Notes
 
@@ -208,10 +249,11 @@ context:
 （既有 266 + `tests/app-pay.dom.test.tsx` 14 + `tests/seat-map.test.ts` 的 `pending` 用例 5）。
 
 **Manual checks:**
-- 真浏览器（`npm run dev`）：锁座 → 点座位 → 去支付 → 模拟成功 → 座位变灰 + 显示票号 → 刷新页面仍能看到这张票（`GET /api/tickets`）
-- 模拟失败：同一路径点「失败」→ 座位回到可选 → 面板文案是「支付失败」
-- 刷新恢复：下单后不付、刷新 → 自动回到支付面板
-- `mkdir` 级联：两个标签页同一座位 → 只有一个能下单，另一个直接进支付态
+- 真浏览器（`npm run dev`）：锁座 → 出现操作条 → 去支付 → 模拟成功 → 显示票号，座位图该格变「已售」
+- 模拟失败：同一路径点「失败」→ 座位回到可选 → 面板文案是「支付失败」，不是「超时」
+- 刷新恢复：下单后**不付**、刷新 → 自动回到该订单的支付面板（`GET /api/orders?status=pending`）；
+  已支付的订单刷新后**不会**再弹面板（`paid` 是终态，本故事没有票列表页，见 Open Questions 3）
+- 双标签页：同一座位两边点「去支付」→ 只有一个 201，另一个 409 带摘要并直接进同一笔订单的面板
 
 ## Open Questions
 
