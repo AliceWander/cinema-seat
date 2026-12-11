@@ -166,6 +166,8 @@ context:
 | 13 | blind · `prisma/schema.prisma:129` | 票只有自增 `id`，无不可猜票号，2.6 列表可枚举 | `low` —— 本系统无入场核销面，枚举无收益 | reject（加列 + 生成规则，非直接更正） |
 | 14 | 验收 · 两份 spec front-matter | spec 写 `done`、`sprint-status` 写 `review`、README 称「已落地」 | `low` 真实（评分红线：文档与代码不一致） | patch（本 CR 收尾时按结论同步，见 2.5 台账 #5） |
 
+**本轮已处置（2026-12-11，patch 优先项）**：`#2` 已补事务内 `statement_timeout`（新增 `config.settleStatementTimeoutMs` = 4s，严格小于事务预算 5s —— 两者相等时实测 Prisma 侧先到期，`statement_timeout` 形同虚设；`conflicts.ts` 同步把 SQLSTATE `57014` 纳入可重试，否则取消会变成 500）；`#3` 已补三条脏库用例（已付无票 → 500、撞 `UNIQUE (order_id)` → 500 且订单仍 `pending`、撞 `UNIQUE (seat_id, show_id)` → 409），三条都做过「删掉对应分支即变红」的反向验证。余 `#4` / `#5` / `#6` / `#14` 待处置。
+
 第 1 轮已裁决、本轮复现但**未提新证据**的条目（不计入本轮）：`#3`（脏座位 409）、`#15`（timeout 快照）、`#16`（回调鉴权）、`#17`（票表全量唯一）。
 
 ## Design Notes
