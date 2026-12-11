@@ -8,7 +8,7 @@ import { prisma } from './shared/db';
 const app = createApp();
 
 /**
- * 停扫描器 / 关 HTTP 连接的上限。两者都可能被「一条卡死的事务」或「keep-alive 连接」拖住，
+ * 停扫描器 / 关 HTTP 连接的上限。两者都可能被「一条迟迟拿不到连接的扫描查询」或「在途的 HTTP 请求」拖住，
  * 无限等会让「关进程」变成一个可能永不返回的操作。超时就告警并继续。
  */
 const STOP_SWEEPER_TIMEOUT_MS = 3_000;
@@ -48,7 +48,13 @@ async function stopSweeperWithTimeout(): Promise<void> {
   }
 }
 
-async function closeServerWithTimeout(target: Server): Promise<void> {
+/**
+ * 关 HTTP 连接，最多等 `CLOSE_SERVER_TIMEOUT_MS`；超时就强制断开剩余连接。
+ *
+ * 导出只为让测试能在进程内用真实 server 与一条在途请求走到「强制断开」分支：
+ * 子进程用例在 Windows 上收不到真正的 SIGTERM（kill 即强杀），走不到这里。
+ */
+export async function closeServerWithTimeout(target: Server): Promise<void> {
   const closed = await raceWithTimeout(
     new Promise<true>((resolve) => target.close(() => resolve(true))),
     CLOSE_SERVER_TIMEOUT_MS,
@@ -70,7 +76,13 @@ async function runShutdown(signal: string): Promise<void> {
   // 换序会在 $disconnect 之后还有扫描器查询，把正常退出变成一堆「连接已关闭」的 warn。
   await stopSweeperWithTimeout();
   if (server !== null) await closeServerWithTimeout(server);
-  await prisma.$disconnect();
+  // 断连失败不能让 shutdown() 以拒绝收场：信号处理处只 `void` 了它，未处理的拒绝会让进程
+  // 以非 0 码崩溃，而且后面的 process.exit(0) 不再执行。记一条 warn 后照常走完退出流程。
+  try {
+    await prisma.$disconnect();
+  } catch (error) {
+    console.warn('[api] 断开数据库连接时出错，继续退出', error);
+  }
 
   // 只有作为入口脚本运行时才强制退出；被测试 import 时 shutdown() 必须正常返回。
   if (isEntryPoint) process.exit(0);

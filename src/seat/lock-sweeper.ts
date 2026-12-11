@@ -16,9 +16,20 @@ import { transitionSeat } from './seat-state';
  *    两步同一事务；任一不成立整条回滚。进程内没有任何锁参与正确性判定。
  *
  * **时效口径**：正常锁的回收只由 `config.lockSweepIntervalMs`（1s 周期）与总预算决定 ——
- * 单批单条的正常路径在「到期点 + 一个周期」内完成。`config.lockSweepRetryBackoffMs`（30s）
- * **只**用于「这一条已经失败或跳过」的坏行，避免它每拍重试一次吃掉整轮预算；
- * 它不改变任何正常锁的回收时效。
+ * 单批单条的正常路径在「到期点 + 一个周期」内完成。跨轮退避**只**作用于「这一条已经失败或跳过」
+ * 的锁，避免它每拍重试一次吃掉整轮预算；它不改变正常锁的回收时效。退避分两档：
+ * - **抛错的锁**（行锁超时、连接池等待超时、死锁等）按**连续失败次数递增**：首次等
+ *   `config.lockSweepFailureBackoffBaseMs`（一个扫描周期），之后逐次翻倍，上限
+ *   `config.lockSweepRetryBackoffMs`。临时故障（例如连接池被瞬时占满）下一拍就重试；
+ *   只有连续失败的坏行才会被逐步压到 30s 一次。
+ * - **状态机没赢下跃迁的锁**（`skipped`）是确定性的坏行，直接退避满 `config.lockSweepRetryBackoffMs`。
+ *
+ * **单条回收的时长上限**：Prisma 的事务 `timeout` 不会中断一条已经发出的语句（实测：`timeout: 500`
+ * 时，被行锁阻塞的更新在 2527ms 才返回），所以每条回收事务开头都用 `set_config(..., true)` 设了
+ * 等长的 `statement_timeout`，由 PostgreSQL 在预算内取消被阻塞的语句。一条被长事务占住的行
+ * 最多拖住本拍约一个 `lockSweepReleaseTimeoutMs`，不会把整轮无限期拖住。
+ * 取到期锁与取座位状态的两条批量查询走连接池、不在事务预算内：连接池被占满时它们要等到
+ * 有空闲连接才会返回，这是本模块唯一不受预算约束的等待。
  *
  * **依赖 1.2 的偏唯一索引 `UNIQUE (seat_id, show_id) WHERE released_at IS NULL`**：
  * 「同一座位至多一条未释放锁」是这里「置位这条锁 → 座位回 available」不会误放别人锁的前提。
@@ -109,6 +120,11 @@ async function releaseExpiredLock(
   try {
     return await prisma.$transaction(
       async (tx) => {
+        // 数据库侧的语句超时：Prisma 的 timeout 不会取消已经发出的语句，一条被行锁阻塞的更新
+        // 会一直等到行锁释放。这里让 PostgreSQL 在预算到点时取消它（第三个参数 true 等价于
+        // SET LOCAL，只对本事务生效），使「单条回收最多占一个预算」真正成立。
+        await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(config.lockSweepReleaseTimeoutMs)}, true)`;
+
         // 「这条锁还归回收管吗」的唯一判据：取消（1.4）、订单接管（Epic 2）、
         // 另一拍先回收，都会让这里影响 0 行 —— 此时座位一行都不碰。
         const claimed = await tx.lock.updateMany({
@@ -178,8 +194,32 @@ function ledgerOnlyWarning(lock: ExpiredLock, seatStatus: SeatStatus | null): st
 /**
  * 失败 / 跳过锁的退避表（lockId → 可重试时刻的毫秒值）。
  * 进程内状态，只影响调度，不参与正确性判定。
+ *
+ * `failures` 是**连续失败次数**，决定抛错锁的下一次退避时长；到点后记录要保留到下一次尝试为止
+ * （不能一到可重试时刻就删，否则每次失败都重新从第一档算起，永远递增不上去）。锁被成功处理后删除记录。
  */
-const retryAfterByLockId = new Map<number, number>();
+interface BackoffEntry {
+  /** 可以再次尝试的最早时刻（毫秒时间戳，按注入的扫描时钟计）。 */
+  retryAt: number;
+  /** 连续失败次数；`skipped` 记为 0（它不递增，固定退避满上限）。 */
+  failures: number;
+}
+
+const retryAfterByLockId = new Map<number, BackoffEntry>();
+
+/**
+ * 抛错锁的跨轮退避：按连续失败次数翻倍（首次一个基准时长），上限 `lockSweepRetryBackoffMs`。
+ * 返回这次要等多少毫秒。调用方负责在成功处理后删除记录，让下一次失败重新从第一档算起。
+ */
+function deferAfterFailure(lockId: number, nowMs: number): number {
+  const failures = (retryAfterByLockId.get(lockId)?.failures ?? 0) + 1;
+  const delayMs = Math.min(
+    config.lockSweepFailureBackoffBaseMs * 2 ** (failures - 1),
+    config.lockSweepRetryBackoffMs,
+  );
+  retryAfterByLockId.set(lockId, { retryAt: nowMs + delayMs, failures });
+  return delayMs;
+}
 
 /**
  * 跑一轮回收：在总预算内反复取批直到排空，返回本轮统计。
@@ -187,7 +227,7 @@ const retryAfterByLockId = new Map<number, number>();
  * - `now` 每取一批重取一次：长轮里中途到期的锁不必再等一整轮；注入固定值时它保持固定。
  * - 总预算默认 `config.lockSweepIntervalMs`：到点就不再启动新的回收，把剩余留给下一拍
  *   （`hasMore` 置位）。预算检查放在取批**之前**：预算为 0 的轮不该还发空查询。
- * - `failed` / `skipped` 的行进入跨轮退避（`config.lockSweepRetryBackoffMs`），
+ * - `failed` / `skipped` 的行进入跨轮退避（抛错递增、跳过固定满 `config.lockSweepRetryBackoffMs`），
  *   退避中的 id 从查询里排除 —— 否则坏行每拍重试一次、吃掉整轮预算。
  *
  * 查询本身抛错时**整轮放弃**（异常向上抛，由 `tick` warn 后等下一拍），
@@ -236,14 +276,19 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
       break;
     }
 
-    // 清掉已过退避期的记录，避免 Map 无界增长。
-    for (const [lockId, retryAt] of retryAfterByLockId) {
-      if (retryAt <= nowMs) retryAfterByLockId.delete(lockId);
+    // 清掉不会再被取到的记录，避免 Map 无界增长：到了可重试时刻、又过了一个上限周期仍没被取到，
+    // 说明这条锁已经不在到期集合里（被取消、被回收或已删除）。到期集合里仍在退避中的记录保留着，
+    // 失败次数才能跨轮累加。
+    const backoffCapMs = config.lockSweepRetryBackoffMs;
+    for (const [lockId, entry] of retryAfterByLockId) {
+      if (entry.retryAt + backoffCapMs <= nowMs) retryAfterByLockId.delete(lockId);
     }
 
-    // 退避中的 id 不取：失败 / 跳过的行不会因账本置位而消失，不排除就会被同一轮（和下一轮）
+    // 仍在退避期内的 id 不取：失败 / 跳过的行不会因账本置位而消失，不排除就会被同一轮（和下一轮）
     // 反复取到；成功回收的行则已因 `released_at` 置位自然消失，不需要进这个列表。
-    const excluded = [...retryAfterByLockId.keys()];
+    const excluded = [...retryAfterByLockId]
+      .filter(([, entry]) => entry.retryAt > nowMs)
+      .map(([lockId]) => lockId);
 
     const batch: ExpiredLock[] = await prisma.lock.findMany({
       where: {
@@ -279,22 +324,24 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
 
         if (outcome.kind === 'released') {
           summary.released += 1;
+          retryAfterByLockId.delete(lock.id);
         } else if (outcome.kind === 'skipped') {
           summary.skipped += 1;
           // 账本被他人改动的那类会自然消失，退避无害；状态机没赢的类型（如 show_id 与座位不符
           // 的坏行）会一直留在待回收集合里，退避是防止它每拍重试的唯一手段。
-          retryAfterByLockId.set(lock.id, nowMs + config.lockSweepRetryBackoffMs);
+          retryAfterByLockId.set(lock.id, { retryAt: nowMs + backoffCapMs, failures: 0 });
         } else {
           summary.ledgerOnly += 1;
+          retryAfterByLockId.delete(lock.id);
           // 事务已提交才记这条 warn（提交失败会走下面的 catch）。
           console.warn(ledgerOnlyWarning(lock, outcome.seatStatus));
         }
       } catch (error) {
         summary.failed += 1;
-        retryAfterByLockId.set(lock.id, nowMs + config.lockSweepRetryBackoffMs);
+        const delayMs = deferAfterFailure(lock.id, nowMs);
         console.warn(
           `[sweeper] 回收锁 ${lock.id}（座位 ${lock.seatId}）失败，本拍跳过，` +
-            `${config.lockSweepRetryBackoffMs / 1000}s 后再试`,
+            `${delayMs / 1000}s 后再试（连续失败 ${retryAfterByLockId.get(lock.id)?.failures} 次）`,
           error,
         );
       }
@@ -411,8 +458,9 @@ export function startLockSweeper(options: LockSweeperOptions = {}): void {
  * 停扫描并等待在途那一轮收尾 —— 调用方（`shutdown`）随后会 `prisma.$disconnect()`，
  * 若还有一轮在跑，会在断开后拿到「连接已关闭」的伪错误。
  *
- * 注意：它**不设上限**；在途轮卡在行锁上时会一直等（单条事务预算见
- * `config.lockSweepReleaseTimeoutMs`，但一条已经在跑的事务收不了手）。
+ * 注意：它**不设上限**，会一直等到在途那一轮结束。正常情况下在途轮最长约 2.5s：回收事务里的语句
+ * 被 `statement_timeout` 限制在 `config.lockSweepReleaseTimeoutMs` 以内，整轮到预算即不再启动新的回收。
+ * 仍可能无限等的一种情况是连接池被占满：取到期锁的批量查询在拿到空闲连接之前不会返回。
  * 调用方若不能无限等，需要自己加超时（`src/server.ts` 就是 3s）。
  */
 export async function stopLockSweeper(): Promise<void> {

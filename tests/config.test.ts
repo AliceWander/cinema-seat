@@ -40,9 +40,11 @@ describe('config', () => {
     expect(config.lockSweepReleaseTimeoutMs).toBe(500);
   });
 
-  it('失败/跳过的重试退避钉在 30 秒（不是「下一拍重试」）', () => {
-    // 退避时长决定坏行多久后重新入队；用例靠「时钟前推 31s」验证它确实生效，
-    // 这里漂移会让那条用例变成空转。
+  it('失败/跳过的重试退避：首次一个扫描周期，逐次翻倍，封顶 30 秒', () => {
+    // 退避时长决定坏行多久后重新入队；lock-timeout 用例按「失败后 1s、再失败 2s、再失败 4s」
+    // 的时序推进注入时钟来验证递增，这里漂移会让那条用例的时序全部错位。
+    expect(config.lockSweepFailureBackoffBaseMs).toBe(1_000);
+    // 跳过的锁固定退避满上限；抛错的锁连续失败时也封顶于此值。
     expect(config.lockSweepRetryBackoffMs).toBe(30_000);
   });
 });

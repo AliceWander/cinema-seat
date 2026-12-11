@@ -98,8 +98,10 @@ export async function setup(): Promise<void> {
   const state = await migrationState();
   const onDisk = migrationsOnDisk();
 
-  // `db push` 建的库没有迁移历史：直接 deploy 会是 P3005，必须先把现有结构「认领」成基线。
-  if (state.kind === 'no-history') {
+  // 有表却没有迁移历史，才是 `db push` 建的库：直接 deploy 会是 P3005，必须先把现有结构「认领」成基线。
+  // 全新空库同样没有迁移表，但 `migrate deploy` 在空库上可以直接建表，所以照常往下走，
+  // 让「缺失表时自动补迁移」对刚 createdb 出来的空库也成立。
+  if (state.kind === 'no-history' && !tablesMissing) {
     throw new Error(
       '[tests] 库里没有迁移历史（_prisma_migrations 不存在），无法执行 migrate deploy（P3005）。\n' +
         '该库很可能是 `prisma db push` 建的。请二选一：\n' +
@@ -118,7 +120,9 @@ export async function setup(): Promise<void> {
     );
   }
 
-  const pending = onDisk.filter((name) => !state.applied.includes(name));
+  // 全新空库没有迁移记录，磁盘上的每一条迁移都是待应用。
+  const applied = state.kind === 'ok' ? state.applied : [];
+  const pending = onDisk.filter((name) => !applied.includes(name));
   if (tablesMissing || pending.length > 0) {
     console.log(
       `[tests] 检测到 ${pending.length} 条未应用的迁移${tablesMissing ? '（或缺表）' : ''}，` +

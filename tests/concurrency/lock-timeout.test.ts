@@ -3,6 +3,7 @@ import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { SeatStatus } from '../../src/generated/prisma/enums';
+import { createApp } from '../../src/app';
 import { lockSeat } from '../../src/seat/lock.service';
 import {
   getLockSweeperStats,
@@ -11,9 +12,16 @@ import {
   sweepExpiredLocks,
 } from '../../src/seat/lock-sweeper';
 import { transitionSeat } from '../../src/seat/seat-state';
-import { shutdown } from '../../src/server';
+import { closeServerWithTimeout, shutdown } from '../../src/server';
 import { config } from '../../src/shared/config';
 import { prisma } from '../../src/shared/db';
+
+// 只有一条用例（「停扫描器超过 3s 仍未返回」）会把 stopLockSweeper 换成永不结束的 Promise；
+// 其余用例通过同一个包装调用真实实现，扫描器的模块级状态不会被复制成两份。
+vi.mock('../../src/seat/lock-sweeper', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/seat/lock-sweeper')>();
+  return { ...actual, stopLockSweeper: vi.fn(actual.stopLockSweeper) };
+});
 
 /**
  * FR-3 / NFR-2：锁到期后的回收。
@@ -102,19 +110,19 @@ async function waitForSeatStatus(
 }
 
 /**
- * 等扫描器真的卡在「更新 lock 账本」这条语句上。
+ * 等到数据库里出现「正被行锁阻塞、且语句形态匹配 `pattern`」的后端。
  * PostgreSQL 里等待行锁的后端会出现在 pg_stat_activity（wait_event_type='Lock'）里，
- * 比固定 sleep 猜时序可靠：用它把「本轮已读完到期集合、还没处理到这一条」的窗口钉死。
+ * 比固定 sleep 猜时序可靠：用它把「本轮已读完到期集合、还没处理到这一条」这类窗口钉死。
  *
  * **前置条件（跑不起来先看这里）**：读 `pg_stat_activity.query` 需要 `pg_read_all_stats`
  * 或 `pg_monitor` 角色（超级用户天然满足 —— 本仓的 `DATABASE_URL` 默认是 postgres）。
  * 用普通账号跑测试时先赋权：`GRANT pg_read_all_stats TO <测试用户>;`（psql 以超级用户执行）。
  * 没有权限就无法观测阻塞时序，此时本 helper 会带着上面这句提示直接失败，而不是静默跳过 ——
- * 两条并发用例是 NFR-2 的关键证据，跳过等于没有证据。替代做法：用超级用户跑测试。
+ * 并发用例是 NFR-2 的关键证据，跳过等于没有证据。替代做法：用超级用户跑测试。
  *
  * 匹配前先把空白压成单空格（Prisma 会换行排版），并用 `.*` 容忍 `"public".` 这类 schema 前缀。
  */
-async function waitForBlockedLedgerUpdate(timeoutMs = 3_000): Promise<void> {
+async function waitForBlockedStatement(pattern: string, timeoutMs = 3_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     let waiting: number;
@@ -125,19 +133,24 @@ async function waitForBlockedLedgerUpdate(timeoutMs = 3_000): Promise<void> {
         WHERE datname = current_database()
           AND state = 'active'
           AND wait_event_type = 'Lock'
-          AND regexp_replace(query, '[[:space:]]+', ' ', 'g') ~* 'update .*"lock" set "released_at"'
+          AND regexp_replace(query, '[[:space:]]+', ' ', 'g') ~* ${pattern}
       `;
       waiting = rows[0]?.waiting ?? 0;
     } catch (error) {
       throw new Error(
         '无法观测行锁阻塞：需要 pg_read_all_stats / pg_monitor 权限，且探测正则需与 Prisma 生成的 ' +
-          `UPDATE "lock" SET "released_at" 语句形态匹配。原始错误：${String(error)}`,
+          `语句形态匹配（正则：${pattern}）。原始错误：${String(error)}`,
       );
     }
     if (waiting > 0) return;
     await sleep(20);
   }
-  throw new Error('扫描器未在预期时间内卡在账本更新上（探测正则：update .*"lock" set "released_at"）');
+  throw new Error(`扫描器未在预期时间内卡在被阻塞的语句上（探测正则：${pattern}）`);
+}
+
+/** 等扫描器真的卡在「更新 lock 账本」这条语句上。 */
+function waitForBlockedLedgerUpdate(timeoutMs = 3_000): Promise<void> {
+  return waitForBlockedStatement('update .*"lock" set "released_at"', timeoutMs);
 }
 
 beforeAll(async () => {
@@ -471,57 +484,147 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
     expect(active[0]?.id).toBe(relocked.id);
   });
 
-  it('单条回收失败不影响同轮其他锁：卡住的那条超时回滚，其余照常回收', async () => {
+  it('单条回收失败不影响同轮其他锁：卡住的那条在预算内被取消，其余照常回收', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const now = new Date('2026-12-11T10:00:00.000Z');
 
     const stuckSeatId = await createSeat('locked');
-    const stuckLock = await createLock(stuckSeatId, { expiresAt: new Date(now.getTime() - 2_000) });
+    const stuckLock = await createLock(stuckSeatId, { expiresAt: new Date(Date.now() - 2_000) });
     const healthySeatId = await createSeat('locked');
-    const healthyLock = await createLock(healthySeatId, {
-      expiresAt: new Date(now.getTime() - 1_000),
-    });
+    const healthyLock = await createLock(healthySeatId, { expiresAt: new Date(Date.now() - 1_000) });
 
     let markRowHeld: () => void = () => undefined;
     const rowHeld = new Promise<void>((resolve) => {
       markRowHeld = resolve;
     });
+    let releaseBlocker: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
 
-    // 占住「先到期」那条锁的行，长于回收事务的 500ms 预算 → 该条以事务超时失败。
+    // 占住「先到期」那条锁的行，并且一直占着，直到本用例放行。
     const blocker = prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "lock" WHERE "id" = ${stuckLock.id} FOR UPDATE`;
       markRowHeld();
-      await sleep(1_200);
+      await gate;
     });
     await rowHeld;
 
-    // 总预算给足（6s）：卡住的那条要吃掉 ~1.2s，默认 1s 预算会让本轮直接收手，
-    // 就测不到「同轮其他锁照常回收」这件事了。
-    const summary = await sweepExpiredLocks({ now, budgetMs: 6_000 });
-    await blocker;
+    // 不注入时钟、不放宽预算：用默认的 1s 预算和真实时间跑，证明卡住的那条只占掉约 500ms
+    // （语句级超时把它取消了），同一轮里排在它后面的锁照常回收。注入固定时钟时预算永远不会耗尽，
+    // 那样测不到「默认预算下」的这条性质。
+    const sweptAt = Date.now();
+    const summary = await sweepExpiredLocks();
+    const elapsedMs = Date.now() - sweptAt;
 
+    // 被阻塞的语句在 statement_timeout（500ms）处被数据库取消，而不是等行锁释放。
+    expect(elapsedMs).toBeLessThan(1_500);
     expect(summary.failed).toBeGreaterThanOrEqual(1);
     expect(summary.released).toBeGreaterThanOrEqual(1);
     expect(await seatStatus(healthySeatId)).toBe('available');
-    expect((await lockRow(healthyLock.id))?.releasedAt?.toISOString()).toBe(now.toISOString());
+    expect((await lockRow(healthyLock.id))?.releasedAt).not.toBeNull();
     // 失败那条整条回滚：账本与座位都保持原样。
     expect(await seatStatus(stuckSeatId)).toBe('locked');
     expect((await lockRow(stuckLock.id))?.releasedAt).toBeNull();
-    expect(warn.mock.calls.some((call) => String(call[0]).includes(String(stuckLock.id)))).toBe(
-      true,
-    );
+    const failureWarn = warn.mock.calls.find((call) => String(call[0]).includes(`回收锁 ${stuckLock.id}（`));
+    expect(failureWarn).toBeDefined();
+    // 是数据库取消的语句（PostgreSQL 57014），不是 Prisma 的事务超时（P2028）。
+    expect(JSON.stringify((failureWarn?.[1] as { meta?: unknown })?.meta)).toContain('57014');
 
-    // 失败锁有 30s 退避：紧接着的一拍不会再去碰它（否则队首那条每轮吃光预算，
-    // 其余到期座位被无限顺延）。
-    await sweepExpiredLocks({ now });
+    // 首次失败只退避一个扫描周期：半秒内不会再碰它。
+    await sweepExpiredLocks({ now: new Date(sweptAt + 500) });
     expect(await seatStatus(stuckSeatId)).toBe('locked');
     expect((await lockRow(stuckLock.id))?.releasedAt).toBeNull();
 
-    // 退避到期（把注入的时钟拨过 30s）后补上 —— 失败不会把这条锁永久漏掉。
-    const later = new Date(now.getTime() + 31_000);
-    const retry = await sweepExpiredLocks({ now: later });
+    releaseBlocker();
+    await blocker;
+
+    // 退避到期（一个扫描周期之后）就补上 —— 失败不会把这条锁永久漏掉。
+    const retryAt = new Date(sweptAt + 2_000);
+    const retry = await sweepExpiredLocks({ now: retryAt });
     expect(retry.released).toBeGreaterThanOrEqual(1);
     expect(await seatStatus(stuckSeatId)).toBe('available');
+    expect((await lockRow(stuckLock.id))?.releasedAt?.toISOString()).toBe(retryAt.toISOString());
+  });
+
+  it('抛错的锁按连续失败次数递增退避：1s → 2s → 4s …，封顶 30s', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const seatId = await createSeat('locked');
+    const base = new Date('2026-12-11T10:00:00.000Z');
+    const stuckLock = await createLock(seatId, { expiresAt: new Date(base.getTime() - 1_000) });
+
+    /** 这条锁被尝试过几次：每次失败打一条带锁 id 的 warn。 */
+    const attempts = (): number =>
+      warn.mock.calls.filter((call) => String(call[0]).includes(`回收锁 ${stuckLock.id}（`)).length;
+    /** 最近一次失败 warn 里写的退避时长（秒）。 */
+    const lastDelaySeconds = (): string => {
+      const last = [...warn.mock.calls]
+      .reverse()
+      .find((call) => String(call[0]).includes(`回收锁 ${stuckLock.id}（`));
+      const match = /本拍跳过，(\d+)s 后再试/.exec(String(last?.[0]));
+      if (match?.[1] === undefined) throw new Error(`失败日志里没有退避时长：${String(last?.[0])}`);
+      return match[1];
+    };
+    const sweepAt = async (offsetMs: number): Promise<void> => {
+      await sweepExpiredLocks({ now: new Date(base.getTime() + offsetMs), budgetMs: 60_000 });
+    };
+
+    let markRowHeld: () => void = () => undefined;
+    const rowHeld = new Promise<void>((resolve) => {
+      markRowHeld = resolve;
+    });
+    let releaseBlocker: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+    // 整个用例期间一直占着这条锁的行：每次重试都会在语句级超时处失败。
+    const blocker = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "lock" WHERE "id" = ${stuckLock.id} FOR UPDATE`;
+      markRowHeld();
+      await gate;
+    });
+    await rowHeld;
+
+    try {
+      await sweepAt(0);
+      expect(attempts()).toBe(1);
+      expect(lastDelaySeconds()).toBe('1'); // 第一次失败：只等一个扫描周期
+
+      await sweepAt(500); // 退避期内：不重试
+      expect(attempts()).toBe(1);
+
+      await sweepAt(1_000);
+      expect(attempts()).toBe(2);
+      expect(lastDelaySeconds()).toBe('2'); // 连续第二次失败：翻倍
+
+      await sweepAt(2_000);
+      expect(attempts()).toBe(2);
+
+      await sweepAt(3_000);
+      expect(attempts()).toBe(3);
+      expect(lastDelaySeconds()).toBe('4');
+
+      // 之后依次是 8s、16s；第 6 次失败本应等 32s，被封顶在 30s。
+      await sweepAt(7_000);
+      await sweepAt(15_000);
+      await sweepAt(31_000);
+      expect(attempts()).toBe(6);
+      expect(lastDelaySeconds()).toBe('30');
+
+      await sweepAt(60_000); // 61s 才到期（31s + 30s）
+      expect(attempts()).toBe(6);
+      await sweepAt(61_000);
+      expect(attempts()).toBe(7);
+
+      // 临时故障一消失，下一拍就恢复：放行行锁后在下一个可重试时刻回收成功。
+      releaseBlocker();
+      await blocker;
+      await sweepAt(91_000);
+      expect(attempts()).toBe(7);
+      expect(await seatStatus(seatId)).toBe('available');
+    } finally {
+      releaseBlocker();
+      await blocker.catch(() => undefined);
+    }
   });
 
   it('本轮去重：skipped 的锁不会被同轮反复取到（否则回滚掉的半态会被再清一次）', async () => {
@@ -660,6 +763,70 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
     expect((await lockRow(secondLock.id))?.releasedAt).not.toBeNull();
   });
 
+  /**
+   * 让「预算在轮中耗尽」可复现：注入一个每读一次就前进 400ms 的时钟（默认预算 1000ms）。
+   * 时钟第 1 次读是轮起点；之后每取一批读一次、每处理一条之前读一次。返回值同时暴露读的次数，
+   * 用来钉住「预算到点后不再多做一次取批」。
+   */
+  function steppingClock(): { now: () => Date; reads: () => number } {
+    const base = Date.now();
+    let count = 0;
+    return {
+      now: () => new Date(base + count++ * 400),
+      reads: () => count,
+    };
+  }
+
+  it('轮中预算耗尽即收手（逐条处理前）：没轮到的锁原样留给下一拍', async () => {
+    const clock = steppingClock();
+    const seatIds: number[] = [];
+    for (const offset of [3_000, 2_000, 1_000]) {
+      const seatId = await createSeat('locked');
+      seatIds.push(seatId);
+      await createLock(seatId, { expiresAt: new Date(Date.now() - offset) });
+    }
+
+    // 读到 400ms 时取批；第 1 条之前读到 800ms（未超预算）→ 处理；第 2 条之前读到 1200ms → 收手。
+    // 所以本轮恰好尝试 1 条。`scanned` 是整轮计数，与库里有没有别的到期锁无关。
+    const summary = await sweepExpiredLocks({ now: clock.now });
+
+    expect(summary.scanned).toBe(1);
+    expect(summary.hasMore).toBe(true);
+    // 至少有一条没轮到：座位与账本都没被动过。
+    const untouched = await Promise.all(
+      seatIds.map(async (seatId) => (await seatStatus(seatId)) === 'locked'),
+    );
+    expect(untouched.filter(Boolean).length).toBeGreaterThanOrEqual(2);
+
+    // 下一拍把它们补上。
+    const next = await sweepExpiredLocks({ now: new Date() });
+    expect(next.hasMore).toBe(false);
+    for (const seatId of seatIds) expect(await seatStatus(seatId)).toBe('available');
+  });
+
+  it('一批处理完、预算正好耗尽：不再取下一批，留给下一拍', async () => {
+    const clock = steppingClock();
+    const seatIds: number[] = [];
+    for (const offset of [3_000, 2_000, 1_000]) {
+      const seatId = await createSeat('locked');
+      seatIds.push(seatId);
+      await createLock(seatId, { expiresAt: new Date(Date.now() - offset) });
+    }
+
+    // 批大小 1：第 1 条在 800ms 时处理完，这一批已空；再读一次是 1200ms → 超出预算，不再取第二批。
+    const summary = await sweepExpiredLocks({ now: clock.now, limit: 1 });
+
+    expect(summary.scanned).toBe(1);
+    expect(summary.hasMore).toBe(true);
+    // 时钟一共被读 4 次：轮起点 1 次、取批 1 次、第 1 条之前 1 次、一批结束后的预算检查 1 次。
+    // 去掉「一批结束后」的那次检查，循环会回到顶部再取一次批：读的次数变成 5，多发一次取批查询。
+    expect(clock.reads()).toBe(4);
+
+    const next = await sweepExpiredLocks({ now: new Date() });
+    expect(next.hasMore).toBe(false);
+    for (const seatId of seatIds) expect(await seatStatus(seatId)).toBe('available');
+  });
+
   it('查询层钉住「只扫 released_at IS NULL」：已释放的行不计入 scanned', async () => {
     const now = new Date('2026-12-11T10:00:00.000Z');
     const releasedAt = new Date(now.getTime() - 30_000);
@@ -767,31 +934,53 @@ describe('周期调度（startLockSweeper / stopLockSweeper）', () => {
   });
 
   it('重入保护：一轮超过扫描周期时，下一拍被跳过，任何时刻只有一轮在跑', async () => {
-    const seatId = await createSeat('locked');
-    const lock = await createLock(seatId, { expiresAt: new Date(Date.now() - 1_000) });
+    // 两条锁的行都被占住：每条回收都会在 statement_timeout（500ms）处被取消，第一轮要处理完这两条
+    // 才结束（约 1s 多），必然与 1s 后的下一拍相撞。只占一条不够 —— 有了语句级超时，单条最多拖 500ms。
+    const firstSeatId = await createSeat('locked');
+    const firstLock = await createLock(firstSeatId, { expiresAt: new Date(Date.now() - 2_000) });
+    const secondSeatId = await createSeat('locked');
+    const secondLock = await createLock(secondSeatId, { expiresAt: new Date(Date.now() - 1_000) });
 
     let markRowHeld: () => void = () => undefined;
     const rowHeld = new Promise<void>((resolve) => {
       markRowHeld = resolve;
     });
+    let releaseBlocker: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
 
-    // 让第一轮卡在行锁上，长于 1s 扫描周期，必然与下一拍相撞。
     const blocker = prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT "id" FROM "lock" WHERE "id" = ${lock.id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT "id" FROM "lock" WHERE "id" = ${firstLock.id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT "id" FROM "lock" WHERE "id" = ${secondLock.id} FOR UPDATE`;
       markRowHeld();
-      await sleep(2_500);
+      await gate;
     });
     await rowHeld;
 
     const before = getLockSweeperStats();
     startLockSweeper();
-    await sleep(4_000);
-    const after = getLockSweeperStats();
-    await blocker;
+    let skipped = false;
+    try {
+      skipped = await waitFor(
+        async () => getLockSweeperStats().skippedTicks - before.skippedTicks >= 1,
+        5_000,
+        '两条锁都卡住时第一轮仍未超过一个扫描周期（重入保护没有被触发）',
+      ).then(
+        () => true,
+        () => false,
+      );
+    } finally {
+      releaseBlocker();
+      await blocker;
+    }
+    expect(skipped).toBe(true);
 
-    // 确实撞上了（否则「不重叠」是空话），且撞上时选择跳过而不是并发跑。
-    expect(after.skippedTicks - before.skippedTicks).toBeGreaterThanOrEqual(1);
-    // 慢轮结束后扫描继续推进（不是卡死）。
+    // 慢轮结束后扫描继续推进（不是卡死），两把锁最终都被回收。
+    await waitForSeatStatus(firstSeatId, 'available', 9_000);
+    await waitForSeatStatus(secondSeatId, 'available', 9_000);
+    const after = getLockSweeperStats();
+
     expect(after.rounds - before.rounds).toBeGreaterThanOrEqual(2);
     // 历史最大并发轮数恒为 1：重入标志失效时这里会变成 2。
     expect(after.maxConcurrentRounds).toBe(1);
@@ -850,7 +1039,9 @@ describe('周期调度（startLockSweeper / stopLockSweeper）', () => {
       settled = true;
     });
 
-    await sleep(400);
+    // 只等 150ms：被阻塞的语句最晚在 500ms（语句级超时）被取消，在途轮随后就结束；
+    // 等久了 shutdown 本来就该返回，这条断言就不再说明「它在等在途轮」。
+    await sleep(150);
     // 把「先停扫描器」换到 $disconnect 之后，这里就会立刻为 true。
     expect(settled, 'shutdown 在在途轮收尾前就返回了（关停顺序被破坏）').toBe(false);
 
@@ -861,37 +1052,100 @@ describe('周期调度（startLockSweeper / stopLockSweeper）', () => {
     expect(getLockSweeperStats().running).toBe(false);
   });
 
-  it('在途轮卡住超过 3s 上限：打印「放弃等待」并仍然返回', async () => {
+  it('停扫描器超过 3s 仍未返回（如连接池被占满）：打印「放弃等待」并仍然返回', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const seatId = await createSeat('locked');
-    const lock = await createLock(seatId, { expiresAt: new Date(Date.now() - 1_000) });
 
-    let markRowHeld: () => void = () => undefined;
-    const rowHeld = new Promise<void>((resolve) => {
-      markRowHeld = resolve;
-    });
-
-    const blocker = prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT "id" FROM "lock" WHERE "id" = ${lock.id} FOR UPDATE`;
-      markRowHeld();
-      await sleep(5_000);
-    });
-    await rowHeld;
-
-    startLockSweeper();
-    await waitForBlockedLedgerUpdate();
+    // 用一条永远不结束的 stopLockSweeper() 代表「在途轮迟迟不收尾」。有了语句级超时之后，
+    // 行锁已经拖不住一轮（被阻塞的语句 500ms 就被取消），现实中剩下能让一轮拖过 3s 的是
+    // 连接池被占满时扫描查询迟迟拿不到连接；那种场景需要占满整个连接池，这里不做真实注入，
+    // 只钉住 shutdown 自己的上限行为。
+    vi.mocked(stopLockSweeper).mockImplementationOnce(() => new Promise<void>(() => undefined));
 
     const startedAt = Date.now();
     await shutdown('TEST-SIGNAL'); // 3s 上限到点后放弃等待，继续关停
     const elapsedMs = Date.now() - startedAt;
 
     expect(elapsedMs).toBeGreaterThanOrEqual(2_500);
-    // 上界留足：$disconnect 会等连接池里那条被卡住的查询（行锁 5s 后释放）。
-    expect(elapsedMs).toBeLessThan(9_000);
+    expect(elapsedMs).toBeLessThan(6_000);
     expect(warn.mock.calls.some((call) => String(call[0]).includes('放弃等待'))).toBe(true);
+  });
 
-    // 行锁释放后收尾；连接可能已被 $disconnect 断掉，这里只关心夹具不抛。
-    await blocker.catch(() => undefined);
+  it('prisma.$disconnect() 拒绝时 shutdown 仍然正常返回，不留下未处理的拒绝', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    vi.spyOn(prisma, '$disconnect').mockRejectedValueOnce(new Error('模拟：断连失败'));
+
+    try {
+      await expect(shutdown('TEST-SIGNAL')).resolves.toBeUndefined();
+      // 未处理的拒绝要等当前宏任务结束才会触发，等一拍再断言。
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+      expect(warn.mock.calls.some((call) => String(call[0]).includes('断开数据库连接时出错'))).toBe(
+        true,
+      );
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
+
+  it('HTTP 连接 3s 内没关完（有在途请求）：强制断开并返回', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const seatId = await createSeat('available');
+
+    let markRowHeld: () => void = () => undefined;
+    const rowHeld = new Promise<void>((resolve) => {
+      markRowHeld = resolve;
+    });
+    let releaseBlocker: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+    // 另一事务占住座位行：锁座请求的条件更新会卡在这一行上，形成一条真正的在途请求
+    // （空闲的 keep-alive 连接会被 server.close() 直接关掉，走不到超时分支）。
+    const blocker = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "seat" WHERE "id" = ${seatId} FOR UPDATE`;
+      markRowHeld();
+      await gate;
+    });
+    await rowHeld;
+
+    const server = createApp().listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => {
+      server.once('listening', () => resolve());
+    });
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+    expect(port).toBeGreaterThan(0);
+
+    const inFlight = fetch(`http://127.0.0.1:${port}/api/shows/${showId}/seats/${seatId}/lock`, {
+      method: 'POST',
+      headers: { 'X-Client-Id': 'close-timeout-client-01' },
+    }).then(
+      () => 'settled',
+      () => 'aborted',
+    );
+
+    try {
+      await waitForBlockedStatement('update .*"seat" set "status"');
+
+      const startedAt = Date.now();
+      await closeServerWithTimeout(server);
+      const elapsedMs = Date.now() - startedAt;
+
+      // 等满 3s 上限才放弃；上界留足给事件循环与断开连接的开销。
+      expect(elapsedMs).toBeGreaterThanOrEqual(2_500);
+      expect(elapsedMs).toBeLessThan(6_000);
+      expect(warn.mock.calls.some((call) => String(call[0]).includes('强制断开'))).toBe(true);
+      // 在途请求的连接被强制断开：客户端一侧是失败，而不是一直挂着。
+      // 不强制断开时这条请求会一直等到行锁放行（下面的 race 兜住，避免用例自己挂死）。
+      const outcome = await Promise.race([inFlight, sleep(1_000).then(() => 'still pending')]);
+      expect(outcome).toBe('aborted');
+    } finally {
+      releaseBlocker();
+      await blocker;
+      await inFlight;
+    }
   });
 
   it('server 接线：启动即拉起扫描器，SIGTERM 后进程退出', async () => {
