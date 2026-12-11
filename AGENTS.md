@@ -46,3 +46,15 @@
 **确需改已应用的 DDL**：新建一条迁移（`IF NOT EXISTS` 幂等），或按「`DROP` 对象 → 删除迁移记录 → `migrate deploy` 重建」处理，让记录由官方路径产生。
 
 **释放锁的顺序：先账本后座位，同一事务。** 置 `lock.released_at` 与 `seat locked → available` 必须在同一事务里，且先置账本；反过来会让「座位已可选、锁仍有效」的半态对下一个请求可见，同一座位出现两个持有者（FR-2 / NFR-1）。座位这一跳统一走 `src/seat/seat-release.ts` 的 `releaseLockedSeat`；账本置位的 WHERE、成功判据与失败处置按各自契约写在调用方，不要参数化成通用释放函数（`decision-log.md` D-049）。
+
+## 规格冻结块的处理顺序（受管块之外的补充规则，`bmad-project-context` 刷新不会覆盖）
+
+**冻结块可以提议，不能直接改。** `_bmad-output/implementation-artifacts/spec-*.md` 里 `<frozen-after-approval>` 内的任何文本（Intent / Boundaries & Constraints / I-O & Edge-Case Matrix）归人方所有。发现描述与实现不符、或应当换一种做法时，正确动作是：在该 spec 的 `## Spec Change Log` 写出**建议改成的文本**（可整段引用）+ 标注「待确认」，**原文一个字都不动**；由人方改，或人方明示授权后再改。
+
+**评审判据可机械执行：** `git diff` 命中冻结块，而同一提交的 `Spec Change Log` 里找不到「建议 + 待确认」→ 按 `high` 处理并回退，不讨论措辞好坏。理由是硬边界（`Never` 里的「不做 X」）一旦先改后问，实现早已按新边界写完，人方说「不同意」只能推倒重来 —— 内容对不等于程序对（为什么立这条见 `decision-log.md` D-057）。
+
+## 前端身份与支付页的归属（受管块之外的补充规则，`bmad-project-context` 刷新不会覆盖）
+
+**观众身份只有一份实现：`web/src/client-id.ts` 的 `getClientId()`。** 所有带身份的前端请求（锁座 / 取消 / 下单 / 支付 / 订单与票查询）一律从它取 `X-Client-Id`，禁止在组件里另存 `clientId`、另生成 UUID 或读第二个 storage key —— 两套身份会让「同一浏览器」的限购、`mine`、我的订单各自算一个 holder。后端侧对应 `src/shared/identity.ts` 的 `requireClientId` / `optionalClientId`，形状由 `tests/client-id.test.ts` 双向钉住。
+
+**跨域合并只能在组合根做。** 需要同时用座位域与订单域的数据（如「本人待支付」）时，落点是 `src/app.ts` 的装配处（路由工厂注入实现，或组合根先取再拼）；`src/seat/` 禁止 import `src/order/`，反之允许（`epic-2-context.md` 的依赖方向）。理由：一张表只有一个 owner 模块，方向的单向性一旦破例，两个域会各自长出对方的读取逻辑。
