@@ -2,7 +2,7 @@ import { Prisma } from '../generated/prisma/client';
 import type { SeatStatus } from '../generated/prisma/enums';
 import { config } from '../shared/config';
 import { prisma } from '../shared/db';
-import { transitionSeat } from './seat-state';
+import { releaseLockedSeat } from './seat-release';
 
 /**
  * 到期锁回收（FR-3 / NFR-2 / ADR-2）：进程内 1s 周期扫描，单实例。
@@ -135,12 +135,9 @@ async function releaseExpiredLock(
         if (claimed.count !== 1) return { kind: 'skipped' } as const;
 
         if (seatStatus === 'locked') {
-          const moved = await transitionSeat(tx, {
-            seatId: lock.seatId,
-            showId: lock.showId,
-            from: 'locked',
-            to: 'available',
-          });
+          // 与 1.4 的取消共用「账本置位后放开座位」这一步（`decision-log.md` D-049）；
+          // 置位 WHERE、`== 1` 的判据与失败回滚都留在本函数，两边的契约本就不同。
+          const moved = await releaseLockedSeat(tx, { seatId: lock.seatId, showId: lock.showId });
 
           // 状态机没赢（并发下座位已被改走，或 show_id 与座位不符的坏行）：回滚账本置位，本轮跳过。
           if (!moved) throw new ReleaseAborted(`座位 ${lock.seatId} 已不在 locked`);

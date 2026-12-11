@@ -10,6 +10,7 @@ import {
   seatNotFound,
   showNotFound,
 } from '../shared/errors';
+import { releaseLockedSeat } from './seat-release';
 import { transitionSeat } from './seat-state';
 
 /** 201 的响应体形状：只说「这把锁」，座位图 DTO 不加字段（见 spec 的 Never）。 */
@@ -160,8 +161,10 @@ export interface CancelLockView {
  *    时间取进程内的 `new Date()`，不是 SQL `now()`：与 `lockSeat` 写 `expiresAt` 用同一个应用时钟
  *    （ADR-2），回收扫描与剩余时长也按它比较；改用库时钟会让两套时钟在机器间漂移时各执一词。
  *    released_at 置位是「释放」这个动作本身（有效性看的是 expires_at，时间口径不因它改变）。
- * 2. 座位状态层：赢下账本后才走状态机 `locked → available`（`transitionSeat` 的条件更新影响行数 == 1）；
- *    它返回 false 时整事务回滚，不留「锁已释放、座位仍锁死」或反向的半态。
+ * 2. 座位状态层：赢下账本后才把座位放回可选，走共用的一步 `releaseLockedSeat`（内部即
+ *    `transitionSeat` 的条件更新，影响行数 == 1）；它返回 false 时整事务回滚，不留
+ *    「锁已释放、座位仍锁死」或反向的半态。这一步与 1.3 的回收共用，但账本置位的 WHERE、
+ *    成功判据与失败处置两边不同，刻意不抽（`decision-log.md` D-049）。
  * 3. `>= 1` 能成立，是因为同一座位同一场次至多一条「未释放」的锁 —— 由迁移里的偏唯一索引
  *    `UNIQUE (seat_id, show_id) WHERE released_at IS NULL` 物理保证
  *    （`prisma/migrations/20261211034244_add_seat_lock/migration.sql`，Prisma schema 表达不了，手工声明）。
@@ -208,7 +211,7 @@ export async function cancelLock(
         });
 
         if (released.count >= 1) {
-          const freed = await transitionSeat(tx, { seatId, showId, from: 'locked', to: 'available' });
+          const freed = await releaseLockedSeat(tx, { seatId, showId });
           if (freed) return { seat: { id: seatId, status: 'available' } };
           // 跃迁不成立（座位已不在 locked）：落到下面统一补读，只为把失败原因说准；事务必然回滚。
         }
