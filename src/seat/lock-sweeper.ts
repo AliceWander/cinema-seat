@@ -349,10 +349,8 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
 
     if (summary.hasMore) break;
     if (batch.length < batchSize) break; // 不足一批 = 已排空
-    if (overBudget(readNow().getTime())) {
-      summary.hasMore = true;
-      break;
-    }
+    // 这一整批处理完后是否已超预算，交给循环顶部那次检查：它在取下一条批之前判定，
+    // 不会多发查询，这里不再重复判一次。
   }
 
   // 跳过汇总成一条（不逐条刷）：否则坏行（如 show_id 与座位不符）既无日志也无退避，

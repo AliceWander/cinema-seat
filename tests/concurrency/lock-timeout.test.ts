@@ -813,13 +813,14 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
       await createLock(seatId, { expiresAt: new Date(Date.now() - offset) });
     }
 
-    // 批大小 1：第 1 条在 800ms 时处理完，这一批已空；再读一次是 1200ms → 超出预算，不再取第二批。
+    // 批大小 1：第 1 条在 800ms 时处理完，这一批已空；回到循环顶部再读一次是 1200ms → 超出预算，
+    // 不取第二批（不足一批的「已排空」判断也轮不到）。
     const summary = await sweepExpiredLocks({ now: clock.now, limit: 1 });
 
     expect(summary.scanned).toBe(1);
     expect(summary.hasMore).toBe(true);
-    // 时钟一共被读 4 次：轮起点 1 次、取批 1 次、第 1 条之前 1 次、一批结束后的预算检查 1 次。
-    // 去掉「一批结束后」的那次检查，循环会回到顶部再取一次批：读的次数变成 5，多发一次取批查询。
+    // 时钟一共被读 4 次：轮起点 1 次、取批 1 次、第 1 条之前 1 次、回到循环顶部的预算检查 1 次。
+    // 预算检查若被挪到取批之后，这里会变成先多发一次取批查询再收手，读的次数随之增加。
     expect(clock.reads()).toBe(4);
 
     const next = await sweepExpiredLocks({ now: new Date() });
