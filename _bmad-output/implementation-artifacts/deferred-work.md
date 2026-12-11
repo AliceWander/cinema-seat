@@ -210,3 +210,10 @@
   status: open（3.3 对账时一并回答）
   summary: 持锁列表的 `total` 是「未释放的锁数」而非「被占座位数」——已被订单接管的 pending 座位不在其中，运营若按 `total` 判断占用率会偏低。
   evidence: 列表的取数条件是 `released_at IS NULL`（与回收扫描器一致），而 2.1 的接管会把 `released_at` 置位、座位仍 `locked`。README 已写明这层差异（3.1 评审 #9），但没有「当前占用视图」这个接口；3.3 的对账要同时读座位状态与订单，是回答它的合适位置。
+
+## Deferred from: 3.3 spec 规划（2026-12-12）
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Design Note 5）
+  status: open（**3.2 落地时必须先解**）
+  summary: `ticket` 表没有失效列，3.2 的作废若「保留票行 + 把座位释放为 available」，3.3 的规则 2（`TICKET_WITHOUT_SOLD_SEAT`）会把每一张作废票报成不一致 —— 对账从此常态误报。
+  evidence: `prisma/schema.prisma:139-155` 的 `Ticket` 只有 `id/orderId/showId/seatId/holderId/createdAt`，无 `voided_at`；而 `tests/module-boundary` 与 3.3 的 `Always` 都禁止 3.3 自己改 schema。二选一：3.2 加 `voided_at`（新迁移）并让规则 2 排除已作废票，或 3.2 作废直接删票行（则规则 2 无需改）。选哪条决定 3.3 的实现是否需要跟着改判据。
