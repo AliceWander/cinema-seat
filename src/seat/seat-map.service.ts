@@ -19,6 +19,16 @@ export interface SeatView {
    * 只回答「是不是你的」，不暴露 holderId；匿名请求全 false。
    */
   mine: boolean;
+  /**
+   * 当前 `X-Client-Id` 是否有**待支付的订单**覆盖这个座位（支付入口的依据，Story 2.2b）。
+   *
+   * 与 `mine` 分开是两个动作各要一个答案：`mine=true` 才能「取消」，`pending=true` 才能
+   * 「去支付」。订单接管时会置位 `lock.released_at`，所以一笔待支付订单的座位必然
+   * `mine=false`（锁已归订单）—— 合成一个布尔就会产出「可取消但取消必得 409」的按钮。
+   *
+   * 值由调用方注入（路由层从订单域取 id 集合），座位域不认识订单语义；匿名请求全 false。
+   */
+  pending: boolean;
 }
 
 export interface SeatMapView {
@@ -66,8 +76,16 @@ export async function listShows(): Promise<{ shows: ShowSummary[] }> {
  * `holder_id = ?` **且** `released_at IS NULL` **且** `expires_at > 应用时钟`。
  * 不允许前端用「本地记录过的 seatId 集合」推断：刷新即丢、跨标签页不一致、到期不自知。
  * 有头时固定两条 SQL（不随座位数增长），匿名时仍只有原来那一条。
+ *
+ * `pendingSeatIds` 由调用方（组合根）从订单域取来注入：**纯值参数，不是订单对象** ——
+ * 座位域只回答「这一格要不要标成待支付」，不认识 `pending` 订单的语义，也就不产生对订单域的依赖。
+ * 缺省空集（1.1 的只读契约不变，`pending` 全 false）。
  */
-export async function getSeatMap(showId: number, holderId: string | null): Promise<SeatMapView> {
+export async function getSeatMap(
+  showId: number,
+  holderId: string | null,
+  pendingSeatIds: ReadonlySet<number> = new Set(),
+): Promise<SeatMapView> {
   const show = await prisma.show.findUnique({
     where: { id: showId },
     select: {
@@ -96,7 +114,11 @@ export async function getSeatMap(showId: number, holderId: string | null): Promi
     },
     seats: [...show.seats]
       .sort(compareSeats)
-      .map((seat) => ({ ...seat, mine: mineSeatIds.has(seat.id) })),
+      .map((seat) => ({
+        ...seat,
+        mine: mineSeatIds.has(seat.id),
+        pending: holderId === null ? false : pendingSeatIds.has(seat.id),
+      })),
   };
 }
 

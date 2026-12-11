@@ -2,7 +2,7 @@
 title: 'Story 2.2b 支付页与 mine 跨域合并'
 type: 'feature'
 created: '2026-12-12'
-status: 'draft'
+status: 'in-review'
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: '9b5c2ff'
@@ -10,9 +10,9 @@ context:
   - '{project-root}/AGENTS.md'
 ---
 
-> **本规格是草案（`status: draft`），尚未批准。** 冻结块**未锁定**：批准前任何人可推翻下面三处待批决策；
-> 批准后按 `AGENTS.md` 的「规格冻结块的处理顺序」与 `decision-log.md` D-057 处理（只能提议，不能直接改）。
-> 待批决策集中在 `## 待批决策（三处）`，请先看那一节。
+> **2026-12-12 人方批准：三处决策按推荐执行（B 同页状态机 / A 暴露 timeout 出口 / B 新增 `pending` 字段）。**
+> 冻结块自此锁定，改动只能按 `AGENTS.md` 的「规格冻结块的处理顺序」与 `decision-log.md` D-057 处理
+> —— 在 `## Spec Change Log` 写建议 + 待确认，原文不动。实现中与原矩阵不符的两处已按该纪律登记为建议。
 
 <frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
 
@@ -108,7 +108,7 @@ context:
 - `web/src/App.tsx` — 支付态状态机（`payState: idle | pending | paid | closed`）、`handleStartPayment` / `handlePay(result)`、刷新后的 bootstrap、把 `clientId` 传给所有请求。
 - `web/src/PaymentPanel.tsx` — **新建**：三态渲染 + 倒计时 + 三个按钮（success / fail / timeout）+ 禁用态；纯展示，不发请求（回调交给 `App`，便于 DOM 测试单独渲染）。
 - `web/src/SeatMap.tsx` — 选中自己已锁的座位时，父级渲染「去支付」；座位格本身**不加**入口（`mine` 与 `pending` 的取舍在面板里做）。
-- `web/src/api.ts` — 新增 `createOrder` / `payWithMockGateway` / `fetchOrders` / `fetchTickets`；`API_ERROR_CODES` 已含本故事用到的全部码，**不新增**。
+- `web/src/api.ts` — 新增 `createOrder` / `payWithMockGateway` / `fetchOrders`（`fetchTickets` 本故事无消费者，未加，见 Implementation Notes）；`API_ERROR_CODES` 已含本故事用到的全部码，**不新增**。
 - `web/src/types.ts` — 新增 `OrderStatus`、`OrderItem`（按 2.6 的 `OrderListItemView` 抄字段）、`TicketItem`。
 - `src/order/query.service.ts` — 新增只读 `findPendingSeatIds(showId, holderId): Promise<Set<number>>`：`holder_id = ? AND show_id = ? AND status = 'pending' AND expires_at > 应用时钟`（走 `order_holder_id_status_idx`）。
 - `src/seat/seat-map.routes.ts` — 改工厂函数 `createSeatMapRouter({ findPendingSeatIds })`：先取集合，再调用 `getSeatMap(showId, holderId, pendingSeatIds)`。
@@ -120,13 +120,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**（批准后再勾）
-- [ ] `web/src/types.ts` / `api.ts` — 四个请求函数 + 视图类型 -- FR-6 / FR-7 / FR-11
-- [ ] `src/order/query.service.ts` — `findPendingSeatIds` -- FR-10
-- [ ] `src/seat/seat-map.service.ts` + `routes.ts` + `src/app.ts` — `pending` 字段与工厂注入 -- FR-10 / ADR-3
-- [ ] `web/src/PaymentPanel.tsx` — 三态 + 倒计时 + 三按钮 -- FR-7 / FR-8
-- [ ] `web/src/App.tsx` — 状态机 + 下单 + 支付 + 刷新恢复 -- FR-6 / FR-7
-- [ ] `tests/app-pay.dom.test.tsx` / `tests/seat-map.test.ts` — 矩阵逐行 -- FR-6/7/8/10/11
-- [ ] `README.md` — 支付页一段（含演示脚本）+ 目录树与计数 -- 交付文档
+- [x] `web/src/types.ts` / `api.ts` — 三个请求函数（`createOrder` / `payWithMockGateway` / `fetchOrders`）+ 视图类型 -- FR-6 / FR-7 / FR-11
+- [x] `src/order/query.service.ts` — `findPendingSeatIds` -- FR-10
+- [x] `src/seat/seat-map.service.ts` + `routes.ts` + `src/app.ts` — `pending` 字段与工厂注入 -- FR-10 / ADR-3
+- [x] `web/src/PaymentPanel.tsx` — 三态 + 倒计时 + 三按钮 -- FR-7 / FR-8
+- [x] `web/src/App.tsx` — 状态机 + 下单 + 支付 + 刷新恢复 -- FR-6 / FR-7
+- [x] `tests/app-pay.dom.test.tsx` / `tests/seat-map.test.ts` — 矩阵逐行 -- FR-6/7/8/10/11
+- [x] `README.md` — 支付页一段（含演示脚本）+ 目录树与计数 -- 交付文档
 
 **Acceptance Criteria:**
 - Given 我锁住一个座位，when 我点它，then 出现「去支付」且同时保留「取消」入口（1.4b 不回归）
@@ -140,11 +140,47 @@ context:
 
 ## Implementation Notes
 
-（待实现后填：实际改动的文件、与 spec 的偏差、测试数增量、反向验证记录。）
+**实现记录（2026-12-12）。** 三处决策全部按批准执行，未新增后端写接口、未新增表 / 迁移 / 错误码。
+
+- **后端**：`src/order/query.service.ts` 新增 `findPendingSeatIds(showId, holderId)`（只回 id 集合）；
+  `src/seat/seat-map.service.ts` 的 `SeatView` 加 `pending: boolean`，`getSeatMap` 收一个**纯值参数**
+  `pendingSeatIds?: ReadonlySet<number>`（缺省空集，1.1 的只读契约不变）；`src/seat/seat-map.routes.ts`
+  由 module 级单例改为工厂 `createSeatMapRouter(deps)`；`src/app.ts` 在组合根绑定实现
+  —— `src/seat/` 没有一行 import 指向 `src/order/`，`tests/module-boundary.test.ts` 仍绿。
+- **前端**：`web/src/PaymentPanel.tsx`（新建，纯展示 + 回调）；`web/src/App.tsx` 加支付态状态机、
+  刷新恢复、到期关单轮询；`web/src/api.ts` 加 `createOrder` / `payWithMockGateway` / `fetchOrders`
+  并让 `requestJson` 支持 JSON 请求体；`web/src/types.ts` 加订单 / 网关类型；`SeatMap` 支持
+  `pending` 座位可点（`onPay`）与 `is-pending` 附加类（不新增 `seat--*` 状态类，契约测试仍守得住）。
+- **入口的三个来源**：① 锁座成功后出现「A3 已锁定 · 去支付」操作条；② 点座位图上 `pending` 的座位；
+  ③ 刷新后 bootstrap 找回最近一笔 `pending` 订单直接开面板。三者都走同一个 `openOrderPanel`。
+- **未实现**：`fetchTickets`（Code Map 里列过）。原因：本故事不显示票列表（`Never` 已写），
+  唯一可能的消费者是「刷新后看已出的票」，而那是完整票列表页的事。留着就是无人调用的死代码，
+  2.6 的 `GET /api/tickets` 仍在，等真正要列表页时再包一层。
+- **测试数**：266 → **285**（`tests/app-pay.dom.test.tsx` 14 项、`tests/seat-map.test.ts` 19 → 24 项），
+  `npm run typecheck` 干净。
+- **反向验证（两条，都真跑过再回退）**：
+  ① 把 `findPendingSeatIds` 的 `WHERE` 加上 `expires_at > now` → 「窗口已过但订单仍 pending」变红
+  （`expected false to be true`），撤掉后复绿 —— 这条钉住「状态是唯一真相、不看时间」。
+  ② 在关单轮询里加一段「本地时钟到点就 `setPayState(phase:'closed')`」→
+  「窗口已过但服务端迟迟不关单」变红，撤掉后复绿 —— 这条钉住「前端不得自行判定已关闭」。
 
 ## Spec Change Log
 
-（批准前为空。批准后本块只能由人方改 —— 智能体只能提议，见 `AGENTS.md` 与 D-057。）
+> 按 `AGENTS.md`「规格冻结块的处理顺序」：以下两处是**建议文本 + 待确认**，冻结块原文一字未动。
+
+- **2026-12-12 · 建议改 I-O 矩阵「刷新页面（有 pending 单）」一行。** 原文写「取最近一条**未过期**的
+  `pending`」；实现取的是「最近一条 `pending`」，**不看 `expiresAt`**。依据：`settlePayment` 显式不判
+  `expires_at`（`src/order/payment.service.ts` 注释：「`pending` 就付、`closed` 就拒」），
+  所以过期但尚未被扫描关掉的订单**仍然付得成**；按时间过滤会把它从界面抹掉，座位反而显示成
+  「他人锁定」——正是本故事要修的 bug 的另一种形态。`tests/seat-map.test.ts` 有一条用例钉住这个事实
+  （「窗口已过但订单仍 pending：pending 保持 true」）。**建议改为**：「取最近一条 `pending`（不看
+  `expiresAt`：状态是唯一真相，窗口到期与否由 2.5 写进状态）」。
+- **2026-12-12 · 建议改 I-O 矩阵「选中自己已锁的座位」一行。** 原文写「选中自己已锁的座位时出现
+  『去支付』，取消入口同时保留（1.4b 行为不变）」——两句在交互上不可同时成立：点自己已锁的座位
+  当前就是「取消」（1.4b 的一次点击），要「出现去支付」就得改成二次确认，那 1.4b 的体验与用例都会变。
+  实现选择**不动 1.4b**：「去支付」的入口是 ① 锁座成功后出现的操作条 ② 点 `pending` 的座位
+  ③ 刷新恢复。**建议改为**：「锁座成功后出现『A3 已锁定 · 去支付』操作条；点 `pending` 的座位回到
+  支付面板；点自己已锁的座位仍是取消（1.4b 不变）」。
 
 ## Review Triage Log
 
@@ -167,6 +203,9 @@ context:
 **Commands:**
 - `npm run typecheck` -- expected: 无 TS 错误
 - `npm test` -- expected: 既有 266 项全绿 + `tests/app-pay.dom.test.tsx` 全绿
+
+**Actual (2026-12-12)：** `npm run typecheck` 无错；`npm test` = **18 文件 / 285 项全绿**
+（既有 266 + `tests/app-pay.dom.test.tsx` 14 + `tests/seat-map.test.ts` 的 `pending` 用例 5）。
 
 **Manual checks:**
 - 真浏览器（`npm run dev`）：锁座 → 点座位 → 去支付 → 模拟成功 → 座位变灰 + 显示票号 → 刷新页面仍能看到这张票（`GET /api/tickets`）

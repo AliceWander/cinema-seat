@@ -7,11 +7,11 @@ import { SeatMap } from '../web/src/SeatMap';
 import type { SeatStatus, SeatView } from '../web/src/types';
 
 const SEATS: SeatView[] = [
-  { id: 1, rowLabel: 'A', colLabel: '1', status: 'available', mine: false },
-  { id: 2, rowLabel: 'A', colLabel: '2', status: 'locked', mine: false },
-  { id: 3, rowLabel: 'A', colLabel: '3', status: 'sold', mine: false },
+  { id: 1, rowLabel: 'A', colLabel: '1', status: 'available', mine: false, pending: false },
+  { id: 2, rowLabel: 'A', colLabel: '2', status: 'locked', mine: false, pending: false },
+  { id: 3, rowLabel: 'A', colLabel: '3', status: 'sold', mine: false, pending: false },
   // 本人持有的锁：唯一的取消入口（mine 由服务端给出，前端只读）。
-  { id: 4, rowLabel: 'A', colLabel: '4', status: 'locked', mine: true },
+  { id: 4, rowLabel: 'A', colLabel: '4', status: 'locked', mine: true, pending: false },
 ];
 
 /**
@@ -149,8 +149,8 @@ describe('SeatMap 渲染', () => {
   it('锁座进行中的座位被禁用，其余可选座位仍可点', () => {
     const onSelect = vi.fn();
     const seats: SeatView[] = [
-      { id: 10, rowLabel: 'A', colLabel: '1', status: 'available', mine: false },
-      { id: 11, rowLabel: 'A', colLabel: '2', status: 'available', mine: false },
+      { id: 10, rowLabel: 'A', colLabel: '1', status: 'available', mine: false, pending: false },
+      { id: 11, rowLabel: 'A', colLabel: '2', status: 'available', mine: false, pending: false },
     ];
     const { container } = render(
       <SeatMap seats={seats} loading={false} onSelect={onSelect} pendingSeatId={10} />,

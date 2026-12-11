@@ -42,6 +42,11 @@ interface SeatMapProps {
   onSelect?: (seat: SeatView) => void;
   /** 点「自己锁的」座位触发取消（`mine` 由服务端给出）；不传则自己的锁也保持只读。 */
   onCancel?: (seat: SeatView) => void;
+  /**
+   * 点「待支付订单覆盖的」座位触发去支付（`pending` 由服务端给出，Story 2.2b）。
+   * 不传时这些座位保持不可点 —— 与 `onCancel` 同一条纪律：不给看起来能点却没动作的按钮。
+   */
+  onPay?: (seat: SeatView) => void;
   /** 正在写（锁座 / 取消）的座位：只禁用它自己，避免重复点击，也不让整张图闪 loading。 */
   pendingSeatId?: number | null;
 }
@@ -56,12 +61,14 @@ export function SeatMap({
   loading,
   onSelect,
   onCancel,
+  onPay,
   pendingSeatId = null,
 }: SeatMapProps) {
   const rows = useMemo(() => groupByRow(seats), [seats]);
   const columnCount = useMemo(() => maxColumn(seats), [seats]);
   const availableCount = seats.filter((seat) => seat.status === 'available').length;
   const mineCount = seats.filter((seat) => seat.mine).length;
+  const pendingCount = seats.filter((seat) => seat.pending).length;
 
   if (loading && seats.length === 0) {
     return <p className="seat-map__hint">座位图加载中…</p>;
@@ -92,33 +99,49 @@ export function SeatMap({
                 // 否则按钮看起来可点、点下去却没动作（比不可点更糟）。
                 const mineMark = seat.status === 'locked' && seat.mine;
                 const cancellable = mineMark && onCancel !== undefined;
+                // 待支付订单覆盖的座位：`mine` 必为 false（订单接管时锁已置 released_at），
+                // 所以它靠自己的标记变成可点，否则就是本故事要修的那个「自己的座位点不动」。
+                // 与 `cancellable` 同时成立（脏数据）时优先给「去支付」：取消那一下必然 409。
+                const payable = seat.status === 'locked' && seat.pending && onPay !== undefined;
                 const pending = pendingSeatId === seat.id;
 
                 return (
                   <button
                     key={seat.id}
                     type="button"
-                    className={`seat seat--${seat.status}${cancellable ? ' is-mine' : ''}`}
+                    className={`seat seat--${seat.status}${cancellable ? ' is-mine' : ''}${seat.pending ? ' is-pending' : ''}`}
                     style={{ gridColumn: Number(seat.colLabel) || undefined }}
-                    // 已锁（非本人）/已售不可点；可选座位发起锁座（1.2），自己锁的发起取消（1.4b）。
-                    disabled={!(selectable || cancellable) || pending}
+                    // 已锁（非本人）/已售不可点；可选座位发起锁座（1.2），自己锁的发起取消（1.4b），
+                    // 待支付的座位发起去支付（2.2b）。
+                    disabled={!(selectable || payable || cancellable) || pending}
                     aria-label={
-                      cancellable
-                        ? `${seat.rowLabel}${seat.colLabel} 已锁定（你锁的），点此释放`
-                        : mineMark
-                          ? `${seat.rowLabel}${seat.colLabel} 已锁定（你锁的）`
-                          : `${seat.rowLabel}${seat.colLabel} ${STATUS_LABEL[seat.status]}`
+                      payable
+                        ? `${seat.rowLabel}${seat.colLabel} 待支付，点此继续支付`
+                        : cancellable
+                          ? `${seat.rowLabel}${seat.colLabel} 已锁定（你锁的），点此释放`
+                          : mineMark
+                            ? `${seat.rowLabel}${seat.colLabel} 已锁定（你锁的）`
+                            : `${seat.rowLabel}${seat.colLabel} ${STATUS_LABEL[seat.status]}`
                     }
-                    title={cancellable ? `${seat.rowLabel}${seat.colLabel} 点此释放` : undefined}
+                    title={
+                      payable
+                        ? `${seat.rowLabel}${seat.colLabel} 点此继续支付`
+                        : cancellable
+                          ? `${seat.rowLabel}${seat.colLabel} 点此释放`
+                          : undefined
+                    }
                     data-seat={`${seat.rowLabel}${seat.colLabel}`}
                     data-seat-status={seat.status}
                     data-seat-mine={seat.mine ? 'true' : 'false'}
+                    data-seat-pending={seat.pending ? 'true' : 'false'}
                     onClick={
                       selectable
                         ? () => onSelect?.(seat)
-                        : cancellable
-                          ? () => onCancel?.(seat)
-                          : undefined
+                        : payable
+                          ? () => onPay?.(seat)
+                          : cancellable
+                            ? () => onCancel?.(seat)
+                            : undefined
                     }
                   >
                     {seat.colLabel}
@@ -143,6 +166,9 @@ export function SeatMap({
         可选 {availableCount} / 共 {seats.length} 座
         {mineCount > 0
           ? ` · 你已锁 ${mineCount} 把${onCancel === undefined ? '' : '（点自己已锁的座位可释放）'}`
+          : ''}
+        {pendingCount > 0
+          ? ` · 待支付 ${pendingCount} 个${onPay === undefined ? '' : '（点待支付的座位可继续付款）'}`
           : ''}
       </p>
     </section>

@@ -102,6 +102,8 @@ function seatMapBody(showId: number) {
       colLabel,
       status: statuses[id] ?? 'available',
       mine: mines[id] ?? false,
+      // 2.2b 起的字段：本文件不涉及支付，恒 false（真相由订单域按 holder 算）。
+      pending: false,
     })),
   };
 }
@@ -111,6 +113,11 @@ const fetchMock = vi.fn(async (input: string, init?: RequestInit): Promise<Respo
   const signal = init?.signal;
 
   if (url === '/api/shows') return json({ shows: [SHOW_A, SHOW_B] });
+
+  // 2.2b 的刷新恢复：没有待支付订单（本文件不测支付，返回空页即可）。
+  if (url.startsWith('/api/orders')) {
+    return json({ total: 0, page: 1, pageSize: 100, items: [] });
+  }
 
   if (init?.method === 'DELETE') {
     // 取消自己的锁：复用 1.4 的 DELETE，路径与锁座相同。

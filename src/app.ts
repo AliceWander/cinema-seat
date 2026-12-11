@@ -2,8 +2,9 @@ import express, { type ErrorRequestHandler, type RequestHandler } from 'express'
 import { orderRouter } from './order/order.routes';
 import { paymentRouter } from './order/payment.routes';
 import { queryRouter } from './order/query.routes';
+import { findPendingSeatIds } from './order/query.service';
 import { lockRouter } from './seat/lock.routes';
-import { seatMapRouter } from './seat/seat-map.routes';
+import { createSeatMapRouter } from './seat/seat-map.routes';
 import { routeNotFound, serializeError } from './shared/errors';
 
 const notFoundHandler: RequestHandler = (req, _res, next) => {
@@ -29,7 +30,9 @@ export function createApp(): express.Express {
     res.json({ status: 'ok' });
   });
 
-  app.use(seatMapRouter);
+  // 座位图：`pending` 标记需要订单域的只读查询，**在这里绑定**（组合根是唯一允许同时依赖两域的地方，
+  // 座位域自己不 import 订单域）。见 `src/seat/seat-map.routes.ts` 的 `SeatMapRouterDeps` 注释。
+  app.use(createSeatMapRouter({ findPendingSeatIds }));
   app.use(lockRouter);
   app.use(orderRouter);
   // 2.2：统一支付回调（无身份头）+ mock 网关发起支付（需 X-Client-Id 且校验订单归属）。

@@ -294,6 +294,80 @@ body {
   box-shadow: inset 0 -3px 0 0 var(--accent), 0 3px 10px rgb(29 78 216 / 25%);
 }
 
+/* 待支付（Story 2.2b）：订单接管后 `mine` 必为 false，这格靠自己的附加类变成可点。
+   与 `is-mine` 用不同色的下划标记，让「可取消」与「可付款」在图上就能分开。 */
+.seat.is-pending:enabled {
+  border-style: solid;
+  border-width: 2px;
+  border-color: var(--warning-border);
+  cursor: pointer;
+  box-shadow: inset 0 -3px 0 0 var(--warning-border);
+}
+
+.seat.is-pending:enabled:hover {
+  transform: translateY(-1px);
+  box-shadow: inset 0 -3px 0 0 var(--warning-border), 0 3px 10px rgb(180 83 9 / 25%);
+}
+
+/* 支付面板：与座位图同页并置（决策 1：不跳路由，座位图常驻可见）。 */
+.pay {
+  margin: 0 0 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--warning-border);
+  border-radius: 10px;
+  background: var(--warning-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pay__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pay__title {
+  margin: 0;
+  font-size: 16px;
+}
+
+.pay__order,
+.pay__line,
+.pay__countdown {
+  margin: 0;
+  font-size: 13px;
+  color: var(--warning-text);
+}
+
+.pay__amount {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.pay__notice {
+  margin: 0;
+  font-size: 14px;
+}
+
+.pay__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.button--ghost {
+  border-color: #cbd5e1;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.button--ghost:hover:not(:disabled) {
+  background: #f1f5f9;
+}
+
 .legend {
   display: flex;
   flex-wrap: wrap;

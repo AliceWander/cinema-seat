@@ -95,9 +95,10 @@
 ## Deferred from: 2.1 由持锁座位下单（2026-12-11）
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-2-1-create-order-from-lock.md`（Design Notes「`mine` 的跨域遗留」）
-  status: open（裁定为 2.2 在**路由层**合并，不改 `seat/`）
+  status: resolved（2.2b 已交付：`pending` 字段 + 组合根注入，落点按依赖方向修正过）
   summary: 下单接管后座位图的 `mine` 变 false，观众自己那张「待支付的座位」在界面上会显示成「被他人锁定」。
   evidence: `mine` 的唯一来源是「本人未释放且未到期的锁」（`src/seat/seat-map.service.ts`）。2.1 的接管会在同一事务里置位 `lock.released_at`，于是 `mine` 立刻为 false，而座位仍 `locked`（本故事刻意不改座位状态）。正确语义是「`mine` 也认本人 `pending` 订单」，但 `seat/` 不能反向依赖 `order/`（架构脊柱的域边界：一张表只有一个 owner 模块）。裁定：2.1 不改（无 UI，不产生用户可见问题），2.2 接入支付页时在**路由层**把两域结果合并 —— `seat-map.routes` 调 order 域的只读查询取「本人 pending 订单的座位集合」，再回填 DTO，`seat-map.service` 保持只认锁。若 2.2 忘了做，表现是「刷新后自己的待支付座位显示为他人锁定、且点不动」。
+  **2.2b 落地时的修正（2026-12-12）**：合并落点不能是 `seat-map.routes` 直接调 order 域 —— 那会让 `src/seat/` 反向 import `src/order/`，违反 `epic-2-context.md` 的依赖方向与 AGENTS.md 的表所有权条款。实际做法是路由改工厂 `createSeatMapRouter({ findPendingSeatIds })`，实现由 `src/app.ts`（组合根）绑定；且**没有复用 `mine`**，而是新增 `pending: boolean` —— 订单接管后 `lock.released_at` 已置位，`mine` 用来表达「可取消」，两者合成一个布尔会产出「可取消但取消必得 409」的按钮（见 `decision-log.md` D-056 与 spec-2-2b 决策 3）。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-2-1-create-order-from-lock.md`（下单事务的 `FOR UPDATE`）
   status: open
@@ -117,9 +118,12 @@
 以下为 2.2 spec 规划时拆出的范围（2026-12-11）。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-2-2-mock-payment-gateway.md`
-  status: open（拆为 Story 2.2b）
+  status: resolved（Story 2.2b 已交付，2026-12-12）
   summary: 支付页 UI 与座位图 `mine` 的跨域合并不在 2.2 内，另立 Story 2.2b（照 1.4 / 1.4b 先例）。
   evidence: 2.2 的交付物是「网关 + 统一回调 + 票表」，全是后端；支付页需要新页面、订单摘要展示、三态按钮与结果回显，属独立可评审可合并的交付面。`mine` 的合并裁定见 2.1 遗留条目（`seat-map.routes` 调 order 域只读查询取本人 `pending` 订单座位集合，`seat-map.service` 保持只认锁），它只在有支付页时才有用户可见意义，故与 UI 同批。`web/src/api.ts` 已把 `ORDER_ALREADY_EXISTS` 的顶层 `order` 摘要透传到 `ApiError.order`（D-046 事后验证），2.2b 直接用。
+
+  **交付记录**：`web/src/PaymentPanel.tsx`（三态 / 倒计时 / 三个网关出口）+ `App.tsx` 的支付态状态机；
+  `fetchTickets` 未实现（本故事不显示票列表，留着就是死代码），完整「我的票」列表页仍未做。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-2-2-mock-payment-gateway.md`
   status: open（留给 3.2 / 3.3）
@@ -156,3 +160,16 @@
   evidence: 2.2 的判重不是通用工具，而是「订单行锁 + 三态判定表」这一具体形状；抽成 `src/shared/` 的通用函数会把「这条订单凭什么算已结算」藏进参数里（与 D-049 拒抽通用释放函数同一理由）。修法有两条且互斥：① 把判重搬进 `src/shared/`，② 改 AGENTS.md 条款为其收窄表述（如「幂等键的**命名与唯一约束**统一，判重逻辑留在各域」）。后者要动 `bmad-project-context` 受管块，故本轮不处理；3.2 的作废幂等会第二次撞上这条，届时必须二选一。
 
 - 复用（本轮复现、结论不变，不重复登记）：`POST /api/payments/callback` 无鉴权（见上面 2.2 段「回调入口不校验身份」条）、票表 `UNIQUE (seat_id, show_id)` 全量唯一与 3.2 作废的冲突（见上面 2.2 段对应条）。两者状态仍为 `open`。
+
+## Deferred from: 2.2b 支付页（2026-12-12）
+
+- source_spec: `tests/concurrency/lock-timeout.test.ts`（不是 spec 缺陷，是全量套件的稳定性问题）
+  status: open
+  summary: `lock-timeout.test.ts` 的实时定时器用例在全量套件负载下偶发失败（一次全量跑出 9 条红：`expected 0 to be greater than or equal to 1` / `expected 1 to be greater than or equal to 2` / `shutdown 在在途轮收尾前就返回了`），单独跑该文件 31 项全绿，随后两次全量也全绿。
+  evidence: 这些用例用**真实** 1s 定时器而不是注入时钟（1.3 的矩阵用例用的是 `sweepExpiredLocks({ now })`，端到端那条才用真定时器），依赖「预算内取消」「下一拍被跳过」这类与墙钟赛跑的断言；套件从 16 个文件涨到 18 个、单轮耗时从 ~55s 涨到 ~65s 后，抖动窗口变窄。**不是 2.2b 引入的缺陷**（本轮唯一的后端改动是座位图多一次 `order` 查询，这些用例不经过该路径），但会污染「全绿」这个信号。
+  evidence_2: 处置备选 ① 把这些断言也改成注入时钟（`startLockSweeper` 接受 `now` 提供者），② 保留真定时器但把断言窗口放宽到 2 个周期。①更彻底、更慢；②会把「重入保护」的严格性降低。**下次动 1.3 的扫描器或加并发用例时必须先解决**，否则「全绿」将逐渐失去证据价值。
+
+- source_spec: `web/src/api.ts`（2.2b 的交付边界）
+  status: open
+  summary: 「我的票」完整列表页未做 —— 支付页只在 `paid` 当场显示结算响应里的票号，刷新之后看不到已购的票。
+  evidence: 2.2b 的 `Never` 明确「只显示刚出的那张票」，完整列表属独立交付面（`GET /api/tickets` 已在 2.6 就绪，缺的只是页面）。做它要回答「票列表和订单列表是两个页面还是一个」，与会话式的「一次一笔」交互不同，值得单独一轮设计而不是塞进支付页。

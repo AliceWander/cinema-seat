@@ -1,4 +1,12 @@
-import type { SeatMapResponse, ShowListResponse } from './types';
+import type {
+  CreatedOrder,
+  MockGatewayResult,
+  OrderListResponse,
+  OrderStatus,
+  PaymentSettlement,
+  SeatMapResponse,
+  ShowListResponse,
+} from './types';
 
 /**
  * web 侧错误码的唯一出处（与后端 `src/shared/errors.ts` 的 `ErrorCodes` 键集必须双向相等，
@@ -102,18 +110,31 @@ interface RequestOptions {
   method?: 'GET' | 'POST' | 'DELETE';
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  /**
+   * 只在 POST 上用（下单无请求体，支付要 `{ orderId, result }`）。
+   * 传对象即按 JSON 发；传 undefined 表示没有请求体 —— 不要传 `{}`，那会让服务端多解析一次空对象。
+   */
+  body?: unknown;
 }
 
 async function requestJson<T>(url: string, options: RequestOptions = {}): Promise<T> {
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const combined = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
 
+  const hasBody = options.body !== undefined;
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...options.headers,
+    ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+  };
+
   let response: Response;
   try {
     response = await fetch(url, {
       method: options.method ?? 'GET',
       signal: combined,
-      headers: { Accept: 'application/json', ...options.headers },
+      headers,
+      body: hasBody ? JSON.stringify(options.body) : undefined,
     });
   } catch (error) {
     if (timeout.aborted) throw new Error(`请求超时（${REQUEST_TIMEOUT_MS / 1000} 秒），请稍后重试`);
@@ -187,6 +208,78 @@ export function cancelLock(
 ): Promise<CancelLockResponse> {
   return requestJson<CancelLockResponse>(`/api/shows/${showId}/seats/${seatId}/lock`, {
     method: 'DELETE',
+    headers: { 'X-Client-Id': clientId },
+    signal,
+  });
+}
+
+/** 下单响应：后端 201 `{ order }`，新建订单必为 `pending`。 */
+export interface CreateOrderResponse {
+  order: CreatedOrder;
+}
+
+/**
+ * 由持锁座位下单（复用 2.1 的接口，不新增写路径）。
+ *
+ * 失败码都在 `API_ERROR_CODES` 里：`NO_ACTIVE_LOCK`(400) / `LOCK_EXPIRED`(409) /
+ * `SEAT_NOT_LOCKED`(409) / `ORDER_ALREADY_EXISTS`(409，错误体**顶层**带 `order` 摘要，
+ * 已由 `readError` 透传到 `ApiError.order`)。
+ */
+export function createOrder(
+  showId: number,
+  seatId: number,
+  clientId: string,
+  signal?: AbortSignal,
+): Promise<CreateOrderResponse> {
+  return requestJson<CreateOrderResponse>(`/api/shows/${showId}/seats/${seatId}/orders`, {
+    method: 'POST',
+    headers: { 'X-Client-Id': clientId },
+    signal,
+  });
+}
+
+/**
+ * 模拟网关发起支付（2.2 的 `POST /api/mock-gateway/pay`）。
+ *
+ * `result` 是「网关这次怎么判」：`success` / `fail` 会当场结算并返回新状态；
+ * `timeout` **不投递回调**，订单留在 `pending`，200 返回 `{ order: { status: 'pending' } }`，
+ * 之后由 2.5 的扫描关单（前端只能等，不能自己判定超时）。
+ *
+ * 失败码：404 `ORDER_NOT_FOUND`（不存在或不是你的，同码不泄漏存在性）、
+ * 409 `ORDER_NOT_PAYABLE`（状态与本次支付相斥）、409 `CONCURRENT_CONFLICT`、400 `INVALID_ARGUMENT`。
+ */
+export function payWithMockGateway(
+  orderId: number,
+  result: MockGatewayResult,
+  clientId: string,
+  signal?: AbortSignal,
+): Promise<PaymentSettlement> {
+  return requestJson<PaymentSettlement>('/api/mock-gateway/pay', {
+    method: 'POST',
+    headers: { 'X-Client-Id': clientId },
+    body: { orderId, result },
+    signal,
+  });
+}
+
+/**
+ * 订单列表（2.6 的 `GET /api/orders`）。
+ *
+ * 支付页需要它的两个理由：① 刷新后认回那笔 `pending` 订单（2.6 没有详情接口，只能拉一页本地匹配）；
+ * ② `timeout` 之后轮询「扫描器把它关了没有」。`page_size` 用 snake_case，与后端契约一致
+ * （`?pageSize=2` 会被忽略，不是契约的一部分）。
+ */
+export function fetchOrders(
+  clientId: string,
+  options: { status?: OrderStatus; pageSize?: number } = {},
+  signal?: AbortSignal,
+): Promise<OrderListResponse> {
+  const params = new URLSearchParams();
+  if (options.status !== undefined) params.set('status', options.status);
+  if (options.pageSize !== undefined) params.set('page_size', String(options.pageSize));
+  const query = params.toString();
+
+  return requestJson<OrderListResponse>(`/api/orders${query === '' ? '' : `?${query}`}`, {
     headers: { 'X-Client-Id': clientId },
     signal,
   });

@@ -83,6 +83,26 @@ export interface ListOrdersOptions extends Pagination {
 }
 
 /**
+ * 本人在这两个维度上「正等着付钱」的座位集合（Story 2.2b 用：座位图的 `pending` 标记）。
+ *
+ * **不判 `expires_at`。** 订单状态是唯一真相（ADR-3 / ADR-4）：`settlePayment` 也只判状态
+ * ——「`pending` 就付、`closed` 就拒」，`expires_at` 过了但扫描器还没关掉的订单**仍然付得成**。
+ * 因此这里按时间过滤会把「还能付的订单」从界面上抹掉，座位反而显示成「他人锁定」然后被点开
+ * 付不了 —— 那是本故事要修的 bug 的另一种形态。窗口到点的事实由 2.5 写进状态，不在这里猜。
+ *
+ * 只回 id 集合：调用方（座位域的 `getSeatMap`）只需要「是不是这一格」，不需要订单对象，
+ * 也就不必让座位域认识订单语义（依赖方向：订单域可依赖座位域，反之不许）。
+ */
+export async function findPendingSeatIds(showId: number, holderId: string): Promise<Set<number>> {
+  const rows = await prisma.order.findMany({
+    where: { holderId, showId, status: 'pending' },
+    select: { seatId: true },
+  });
+
+  return new Set(rows.map((row) => row.seatId));
+}
+
+/**
  * 列表附带的场次 / 座位信息：**固定两次批量读**，不随页大小增长，更不逐条补查（N+1）。
  *
  * 为什么不是 `include`：`order` / `ticket` 按 2.2 的显式决定不建外键、不设反向关系

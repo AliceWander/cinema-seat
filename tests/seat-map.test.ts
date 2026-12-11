@@ -24,6 +24,8 @@ let earliestShowId: number | null = null;
 let mineShowId: number | null = null;
 /** 同一 holder 的另一场次：用来证明 mine 只看本场次。 */
 let mineOtherShowId: number | null = null;
+/** `pending` 用例专用场次（2.2b）：`mine` 那组用例会把 A1–A4 锁住不放，不能共用座位。 */
+let pendingShowId: number | null = null;
 
 const MINE_SEATS = ['1', '2', '3', '4'];
 
@@ -89,15 +91,37 @@ beforeAll(async () => {
     },
   });
   mineOtherShowId = mineOtherShow.id;
+
+  // pending 夹具：另一组可选座位，测试里经真实「锁座 → 下单」链路建立待支付订单。
+  const pendingShow = await prisma.show.create({
+    data: {
+      title: '测试场次 · pending',
+      screen: '测试厅',
+      startsAt: new Date('2026-12-12T13:00:00.000Z'),
+      seats: {
+        create: MINE_SEATS.map((colLabel) => ({ rowLabel: 'A', colLabel })),
+      },
+    },
+  });
+  pendingShowId = pendingShow.id;
 });
 
 afterAll(async () => {
   // beforeAll 中途失败时 id 可能仍未赋值：不要用 undefined 拼清理条件，避免掩盖真实失败。
-  const ids = [showId, emptyShowId, earliestShowId, mineShowId, mineOtherShowId].filter(
+  const ids = [
+    showId,
+    emptyShowId,
+    earliestShowId,
+    mineShowId,
+    mineOtherShowId,
+    pendingShowId,
+  ].filter(
     (id): id is number => id !== null,
   );
   if (ids.length > 0) {
-    // lock 对 seat 没有外键（账本是历史账本），先清锁再清座。
+    // 票 / 订单 / 锁 对 seat 都没有外键（账本是历史账本）：按「后写的先清」顺序删干净。
+    await prisma.ticket.deleteMany({ where: { showId: { in: ids } } });
+    await prisma.order.deleteMany({ where: { showId: { in: ids } } });
     await prisma.lock.deleteMany({ where: { showId: { in: ids } } });
     await prisma.seat.deleteMany({ where: { showId: { in: ids } } });
     await prisma.show.deleteMany({ where: { id: { in: ids } } });
@@ -295,6 +319,8 @@ interface MineSeat {
   colLabel: string;
   status: string;
   mine: boolean;
+  /** 2.2b：本人是否有待支付订单覆盖这格（与 `mine` 各答一个问题，见 spec 决策 3）。 */
+  pending: boolean;
 }
 
 describe('GET /api/shows/:showId/seats · mine（可选 X-Client-Id）', () => {
@@ -472,5 +498,127 @@ describe('GET /api/shows/:showId/seats · mine（可选 X-Client-Id）', () => {
     // 场次列表与身份无关，不加这条（避免把「禁缓存」无谓地扩散到只读公共数据）。
     const shows = await request(app).get('/api/shows');
     expect(shows.headers['cache-control']).not.toBe('no-store');
+  });
+});
+
+/**
+ * Story 2.2b：座位图的 `pending` 标记（本人有待支付订单覆盖这格）。
+ *
+ * `mine` 与 `pending` 各答一个问题：`mine=true` 才能「取消」，`pending=true` 才能「去支付」。
+ * 订单接管时会置位 `lock.released_at`，所以一笔待支付订单的座位必然 `mine=false` ——
+ * 这两个字段若能合成一个布尔，这里的第一条断言就没有存在意义了。
+ */
+describe('GET /api/shows/:showId/seats · pending（2.2b）', () => {
+  let holderSeq = 0;
+  function nextHolder(): string {
+    holderSeq += 1;
+    return `pending-holder-${String(holderSeq).padStart(3, '0')}`;
+  }
+
+  async function seatIdOf(colLabel: string): Promise<number> {
+    const id = pendingShowId;
+    if (id === null) throw new Error('测试夹具未就绪');
+    const seat = await prisma.seat.findFirst({
+      where: { showId: id, rowLabel: 'A', colLabel },
+      select: { id: true },
+    });
+    if (seat === null) throw new Error(`座位 A${colLabel} 未就绪`);
+    return seat.id;
+  }
+
+  /** 真实链路：锁座 → 下单。`pending` 必须由真实订单行推出，不靠测试造假的 DTO。 */
+  async function orderViaHttp(holder: string, colLabel: string): Promise<{ seatId: number; orderId: number }> {
+    const id = pendingShowId;
+    if (id === null) throw new Error('测试夹具未就绪');
+    const seatId = await seatIdOf(colLabel);
+
+    const locked = await request(app)
+      .post(`/api/shows/${id}/seats/${seatId}/lock`)
+      .set('X-Client-Id', holder);
+    expect(locked.status).toBe(201);
+
+    const ordered = await request(app)
+      .post(`/api/shows/${id}/seats/${seatId}/orders`)
+      .set('X-Client-Id', holder);
+    expect(ordered.status).toBe(201);
+
+    return { seatId, orderId: (ordered.body as { order: { id: number } }).order.id };
+  }
+
+  function getSeats(clientId?: string) {
+    const base = request(app).get(`/api/shows/${pendingShowId}/seats`);
+    return clientId === undefined ? base : base.set('X-Client-Id', clientId);
+  }
+
+  it('下单后：该座位 pending=true 且 mine=false，座位仍是 locked（接管只换计时人）', async () => {
+    const holder = nextHolder();
+    const { seatId } = await orderViaHttp(holder, '1');
+
+    const response = await getSeats(holder);
+
+    expect(response.status).toBe(200);
+    const seat = (response.body.seats as MineSeat[]).find((item) => item.id === seatId);
+    expect(seat).toBeDefined();
+    expect(seat?.pending).toBe(true);
+    // 关键：锁已由订单接管（released_at 置位），所以「可取消」必须为 false。
+    expect(seat?.mine).toBe(false);
+    expect(seat?.status).toBe('locked');
+  });
+
+  it('同一座位对另一个 holder：pending 全 false（待支付不跨人泄漏）', async () => {
+    const owner = nextHolder();
+    const stranger = nextHolder();
+    await orderViaHttp(owner, '2');
+
+    const response = await getSeats(stranger);
+
+    expect(response.status).toBe(200);
+    expect((response.body.seats as MineSeat[]).every((item) => item.pending === false)).toBe(true);
+  });
+
+  it('fail 回调关单后：pending 变回 false，座位回到 available', async () => {
+    const holder = nextHolder();
+    const { seatId, orderId } = await orderViaHttp(holder, '3');
+
+    const settled = await request(app)
+      .post('/api/payments/callback')
+      .send({ orderId, result: 'fail' });
+    expect(settled.status).toBe(200);
+
+    const response = await getSeats(holder);
+    const seat = (response.body.seats as MineSeat[]).find((item) => item.id === seatId);
+    expect(seat?.pending).toBe(false);
+    expect(seat?.status).toBe('available');
+  });
+
+  it('窗口已过但订单仍 pending：pending 保持 true（状态是唯一真相，不看时间）', async () => {
+    const holder = nextHolder();
+    const { seatId, orderId } = await orderViaHttp(holder, '4');
+
+    // 只把窗口推到过去，不动状态：等价于「扫描器还没轮到它」。`settlePayment` 只判状态，
+    // 所以这笔订单此刻**仍然付得成** —— 界面若按时间把它抹掉，就会显示成「他人锁定」。
+    await prisma.order.update({
+      where: { id: orderId },
+      data: { expiresAt: new Date(Date.now() - 1000) },
+    });
+
+    const response = await getSeats(holder);
+    const seat = (response.body.seats as MineSeat[]).find((item) => item.id === seatId);
+    expect(seat?.pending).toBe(true);
+  });
+
+  it('匿名请求：pending 全 false，且不查订单表（省一次固定查询）', async () => {
+    const orderQuery = vi.spyOn(prisma.order, 'findMany');
+    try {
+      const response = await getSeats();
+
+      expect(response.status).toBe(200);
+      const seats = response.body.seats as MineSeat[];
+      expect(seats.length).toBeGreaterThan(0);
+      expect(seats.every((seat) => seat.pending === false)).toBe(true);
+      expect(orderQuery).not.toHaveBeenCalled();
+    } finally {
+      orderQuery.mockRestore();
+    }
   });
 });

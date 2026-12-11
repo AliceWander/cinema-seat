@@ -3,13 +3,24 @@ import {
   API_ERROR_CODES,
   ApiError,
   cancelLock,
+  createOrder,
+  fetchOrders,
   fetchSeatMap,
   fetchShows,
   lockSeat,
+  payWithMockGateway,
 } from './api';
 import { getClientId } from './client-id';
+import { PaymentPanel } from './PaymentPanel';
 import { SeatMap } from './SeatMap';
-import type { SeatMapResponse, SeatView, ShowSummary } from './types';
+import type {
+  MockGatewayResult,
+  OrderItem,
+  OrderStatus,
+  SeatMapResponse,
+  SeatView,
+  ShowSummary,
+} from './types';
 
 const timeFormatter = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
@@ -39,6 +50,24 @@ const POLL_INTERVAL_MS = 1000;
  * web 不 import src/，这里只用于文案里的数字；换成别的值不会改变后端的判定。
  */
 const MAX_LOCKS_PER_HOLDER = 4;
+
+/** 窗口到期后的关单轮询：每秒一次、最多 30 次（≥2.5 的 ≤5s 时延，留足抖动余量）。 */
+const CLOSE_POLL_INTERVAL_MS = 1000;
+const CLOSE_POLL_MAX_ATTEMPTS = 30;
+
+/**
+ * 支付面板的状态。
+ *
+ * `phase` 独立于 `order.status`：`timeout` 之后前端手里的订单仍是 `pending`，阶段要等后端说
+ * `closed` 才切换 —— 面板的「已关闭」只能由服务端事实驱动（spec 的 Always）。
+ */
+interface PayPanelState {
+  order: OrderItem;
+  phase: OrderStatus;
+  ticketId: number | null;
+  /** `closed` 的成因：网关回 fail（当场关单）/ 窗口到期由扫描关单。 */
+  closedReason: 'fail' | 'timeout' | null;
+}
 
 function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return `${error.message}（${error.code}）`;
@@ -74,6 +103,16 @@ export default function App() {
   const [pendingSeatId, setPendingSeatId] = useState<number | null>(null);
   const [lockNotice, setLockNotice] = useState<string | null>(null);
   const [lockError, setLockError] = useState<string | null>(null);
+
+  // 2.2b：刚锁下的座位（操作条入口）与支付面板。
+  const [orderSeat, setOrderSeat] = useState<SeatView | null>(null);
+  const [payState, setPayState] = useState<PayPanelState | null>(null);
+  const [paying, setPaying] = useState<MockGatewayResult | null>(null);
+  const [payError, setPayError] = useState<string | null>(null);
+  // 倒计时用的「现在」：只驱动展示，不参与任何状态判定（判定只认后端 status）。
+  const [now, setNow] = useState(() => Date.now());
+  // 用户是否亲手切过场次。刷新恢复时要把场次对齐到订单所在场，但不能覆盖用户的选择。
+  const userPickedShow = useRef(false);
 
   // 每次读数自增；只有最新一次的响应可以落到 state（切场次 / 手动刷新 / 轮询会互相追尾）。
   const requestSeq = useRef(0);
@@ -275,6 +314,8 @@ export default function App() {
               },
         );
         setLockNotice(`已锁定 ${label}`);
+        // 锁完立刻给「去支付」的入口：观众此刻的下一步意图就是付钱，不该再去别处找按钮。
+        setOrderSeat(seat);
 
         // 再拉一拍后台刷新，与库对齐（这拍的 seq 比被作废的那次新，能正常落地）。
         void loadSeatMap(showId, { background: true });
@@ -345,6 +386,8 @@ export default function App() {
               },
         );
         setLockNotice(`已释放 ${label}`);
+        // 刚释放的座位不该还挂着「去支付」——那笔锁已经没了。
+        setOrderSeat((current) => (current !== null && current.id === seat.id ? null : current));
 
         void loadSeatMap(showId, { background: true });
       } catch (error) {
@@ -375,6 +418,295 @@ export default function App() {
     [selectedShowId, beginSeatWrite, invalidateInFlightReads, loadSeatMap],
   );
 
+  /**
+   * 把一笔订单装进支付面板。阶段直接取后端 `status` —— 前端不猜。
+   *
+   * 不在这里清 `payError`：`ORDER_NOT_PAYABLE` 的处置顺序是「先报错、再重新读订单」，
+   * 若打开面板顺手清错误，刚写进去的文案会被自己抹掉。
+   */
+  const openOrderPanel = useCallback((item: OrderItem): void => {
+    setOrderSeat(null);
+    setPaying(null);
+    setNow(Date.now());
+    setPayState({ order: item, phase: item.status, ticketId: null, closedReason: null });
+    // 刷新恢复后面板与座位图必须指同一场；用户亲手切过场次时不抢。
+    setSelectedShowId((current) => (userPickedShow.current ? current : item.showId));
+  }, []);
+
+  /** 按 id 找回订单并打开面板（2.6 没有详情接口：拉一页列表本地匹配）。 */
+  const openOrderById = useCallback(
+    async (orderId: number): Promise<boolean> => {
+      try {
+        const response = await fetchOrders(getClientId(), { pageSize: 100 });
+        const item = response.items.find((row) => row.id === orderId);
+        if (item === undefined) return false;
+        openOrderPanel(item);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [openOrderPanel],
+  );
+
+  // 刷新恢复：最近一笔 `pending` 订单 = 观众离开支付页时的现场，直接把面板放回来。
+  // 只恢复 `pending`：`paid` / `closed` 是终态，把用户按回一个已结束的面板没有意义。
+  useEffect(() => {
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const response = await fetchOrders(getClientId(), { status: 'pending', pageSize: 100 });
+        if (cancelled) return;
+        const pendingOrder = response.items[0];
+        if (pendingOrder === undefined) return;
+        setPayError(null);
+        openOrderPanel(pendingOrder);
+      } catch {
+        // 恢复失败不影响选座：锁座、下单仍可正常走。
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [openOrderPanel]);
+
+  /**
+   * 去支付：由持锁座位下单（2.1）。成功即打开面板；409 `ORDER_ALREADY_EXISTS` 不是错误，
+   * 是「你已经下过单」—— 摘要里带 id，直接把这笔订单找回来，观众的感觉是「回到支付页」。
+   */
+  const handleOrder = useCallback(
+    async (seat: SeatView): Promise<void> => {
+      if (selectedShowId === null) return;
+
+      const myWriteId = beginSeatWrite(seat.id);
+      if (myWriteId === null) return;
+
+      const showId = selectedShowId;
+      const label = `${seat.rowLabel}${seat.colLabel}`;
+      const showRef =
+        visibleSeatMap === null
+          ? null
+          : { title: visibleSeatMap.show.title, startsAt: visibleSeatMap.show.startsAt };
+
+      const isCurrentShow = (): boolean => selectedShowIdRef.current === showId;
+
+      try {
+        const { order } = await createOrder(showId, seat.id, getClientId());
+        if (!isCurrentShow()) return;
+
+        setLockNotice(null);
+        setLockError(null);
+        setPayError(null);
+        openOrderPanel({
+          id: order.id,
+          showId: order.showId,
+          seatId: order.seatId,
+          status: order.status,
+          amountCents: order.amountCents,
+          expiresAt: order.expiresAt,
+          createdAt: new Date().toISOString(),
+          closedAt: null,
+          show: showRef,
+          seat: { rowLabel: seat.rowLabel, colLabel: seat.colLabel },
+        });
+        // 座位图要立刻显示「待支付」（`pending` 标记由服务端算，这一拍把本地状态带到位）。
+        void loadSeatMap(showId, { background: true });
+      } catch (error) {
+        if (!isCurrentShow()) return;
+
+        if (error instanceof ApiError && error.code === API_ERROR_CODES.ORDER_ALREADY_EXISTS) {
+          const existing = error.order;
+          if (existing !== undefined && (await openOrderById(existing.id))) {
+            setLockError(null);
+            return;
+          }
+          setLockError(`${label} 已有订单，但没能找回它，请刷新页面`);
+          return;
+        }
+
+        setLockNotice(null);
+        if (error instanceof ApiError && error.code === API_ERROR_CODES.NO_ACTIVE_LOCK) {
+          setLockError(`这把锁已失效（可能已取消或已到期），请重新选座`);
+        } else if (error instanceof ApiError && error.code === API_ERROR_CODES.LOCK_EXPIRED) {
+          setLockError(`${label} 的锁已超时，请重新选座`);
+        } else if (error instanceof ApiError && error.code === API_ERROR_CODES.SEAT_NOT_LOCKED) {
+          setLockError(`${label} 座位状态异常，请刷新后重试`);
+        } else if (error instanceof ApiError && error.code === API_ERROR_CODES.CONCURRENT_CONFLICT) {
+          setLockError(`${label} 下单冲突，请稍后重试`);
+        } else {
+          setLockError(`${label} 下单失败：${errorMessage(error)}`);
+        }
+        void loadSeatMap(showId, { background: true });
+      } finally {
+        if (writeSeq.current === myWriteId) {
+          pendingWriteRef.current = null;
+          setPendingSeatId(null);
+        }
+      }
+    },
+    [selectedShowId, visibleSeatMap, beginSeatWrite, openOrderPanel, openOrderById, loadSeatMap],
+  );
+
+  /** 点「待支付」的座位：找回那笔订单打开面板（座位图按 id 找订单，2.6 没有详情接口）。 */
+  const handlePaySeat = useCallback(
+    async (seat: SeatView): Promise<void> => {
+      if (selectedShowId === null) return;
+      const showId = selectedShowId;
+      const label = `${seat.rowLabel}${seat.colLabel}`;
+
+      try {
+        const response = await fetchOrders(getClientId(), { status: 'pending', pageSize: 100 });
+        const item = response.items.find((row) => row.seatId === seat.id && row.showId === showId);
+        if (item === undefined) {
+          setLockError(`${label} 的待支付订单没查到，已刷新座位图`);
+          void loadSeatMap(showId, { background: true });
+          return;
+        }
+        setPayError(null);
+        setLockError(null);
+        openOrderPanel(item);
+      } catch (error) {
+        setLockError(`读取订单失败：${errorMessage(error)}`);
+      }
+    },
+    [selectedShowId, openOrderPanel, loadSeatMap],
+  );
+
+  /**
+   * 模拟网关支付。三种结果都由后端定状态，前端只跟着改面板：
+   * `success` → `paid` + 票号；`fail` → `closed`；`timeout` → 订单**仍是** `pending`（不投递回调），
+   * 面板继续显示倒计时，到期后由下面的轮询等 2.5 的扫描关单。
+   */
+  const handlePay = useCallback(
+    async (result: MockGatewayResult): Promise<void> => {
+      if (payState === null || paying !== null) return;
+
+      const { order } = payState;
+      setPaying(result);
+      setPayError(null);
+
+      try {
+        const settlement = await payWithMockGateway(order.id, result, getClientId());
+        const status = settlement.order.status;
+
+        setPayState((current) => {
+          if (current === null || current.order.id !== order.id) return current;
+          return {
+            ...current,
+            phase: status,
+            ticketId: settlement.ticket?.id ?? current.ticketId,
+            closedReason:
+              status === 'closed'
+                ? result === 'timeout'
+                  ? 'timeout'
+                  : 'fail'
+                : current.closedReason,
+          };
+        });
+
+        if (status !== 'pending') {
+          // 座位图要跟着变：`paid` → 该格 `sold`；`closed` → 该格回到 `available`。
+          void loadSeatMap(order.showId, { background: true });
+        }
+      } catch (error) {
+        if (error instanceof ApiError && error.code === API_ERROR_CODES.ORDER_NOT_FOUND) {
+          // 与他人订单同码（2.2 不泄漏存在性）：不细究，退回座位图。
+          setPayState(null);
+          setLockError('订单不存在或已失效，已退回座位图');
+          void loadSeatMap(order.showId, { background: true });
+        } else if (error instanceof ApiError && error.code === API_ERROR_CODES.ORDER_NOT_PAYABLE) {
+          setPayError('订单状态与本次支付相斥，已重新读取订单，请确认后再操作');
+          await openOrderById(order.id);
+        } else if (error instanceof ApiError && error.code === API_ERROR_CODES.CONCURRENT_CONFLICT) {
+          setPayError('操作冲突，请稍后重试');
+        } else {
+          setPayError(`支付失败：${errorMessage(error)}`);
+        }
+      } finally {
+        setPaying(null);
+      }
+    },
+    [payState, paying, loadSeatMap, openOrderById],
+  );
+
+  // 面板开着时每秒推进「现在」：只喂倒计时，不参与任何判定。
+  useEffect(() => {
+    if (payState === null || payState.phase !== 'pending') return;
+
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [payState]);
+
+  /**
+   * 窗口到期后的关单轮询：**只问后端「关了吗」**。前端自己的时钟到点不构成「已关闭」——
+   * 关单是 2.5 的扫描做的，界面抢先说关就是假一致（spec 的 Always / Design Notes）。
+   * 上限 30 拍后停手并提示手动刷新，不假装成功。
+   */
+  useEffect(() => {
+    if (payState === null || payState.phase !== 'pending') return;
+
+    const orderId = payState.order.id;
+    const deadline = Date.parse(payState.order.expiresAt);
+    if (Number.isNaN(deadline)) return;
+
+    let attempts = 0;
+    const timer = window.setInterval(() => {
+      if (Date.now() < deadline) return;
+
+      attempts += 1;
+      if (attempts > CLOSE_POLL_MAX_ATTEMPTS) {
+        window.clearInterval(timer);
+        setPayError('还没等到关单结果，请稍后手动刷新页面确认');
+        return;
+      }
+
+      void (async () => {
+        try {
+          const response = await fetchOrders(getClientId(), { pageSize: 100 });
+          const item = response.items.find((row) => row.id === orderId);
+          if (item === undefined || item.status === 'pending') return;
+
+          setPayState((current) => {
+            if (current === null || current.order.id !== orderId) return current;
+            return {
+              order: item,
+              phase: item.status,
+              ticketId: current.ticketId,
+              closedReason:
+                item.status === 'closed' ? (current.closedReason ?? 'timeout') : current.closedReason,
+            };
+          });
+          void loadSeatMap(item.showId, { background: true });
+        } catch {
+          // 网络抖动：下一拍再试（上限由 attempts 兜住）。
+        }
+      })();
+    }, CLOSE_POLL_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [payState, loadSeatMap]);
+
+  const payRemainingSeconds =
+    payState === null
+      ? 0
+      : Math.max(0, Math.ceil((Date.parse(payState.order.expiresAt) - now) / 1000));
+
+  const payShowLabel =
+    payState?.order.show === null || payState?.order.show === undefined
+      ? '场次未知'
+      : `${payState.order.show.title} · ${formatTime(payState.order.show.startsAt)}`;
+
+  const paySeatLabel =
+    payState?.order.seat === null || payState?.order.seat === undefined
+      ? '座位未知'
+      : `${payState.order.seat.rowLabel}${payState.order.seat.colLabel}`;
+
   return (
     <div className="page">
       <header className="page__header">
@@ -394,11 +726,13 @@ export default function App() {
               value={selectedShowId ?? ''}
               onChange={(event) => {
                 const value = event.currentTarget.value;
+                userPickedShow.current = true;
                 setSelectedShowId(value === '' ? null : Number(value));
                 // 与场次绑定的残留一律清掉：否则页脚还显示上一场次的数据时间，
                 // 上一场次没回来的写请求还会用「正在处理上一个座位」挡住新场次的第一次点击。
                 setLockNotice(null);
                 setLockError(null);
+                setOrderSeat(null);
                 setSeatMapStale(false);
                 setRefreshedAt(null);
                 // 作废旧的在途写序号：旧请求收尾时 `writeSeq.current === myWriteId` 不再成立，
@@ -452,6 +786,46 @@ export default function App() {
         </p>
       ) : null}
 
+      {payState !== null ? (
+        <PaymentPanel
+          order={payState.order}
+          phase={payState.phase}
+          ticketId={payState.ticketId}
+          closedReason={payState.closedReason}
+          paying={paying}
+          remainingSeconds={payRemainingSeconds}
+          showLabel={payShowLabel}
+          seatLabel={paySeatLabel}
+          error={payError}
+          onPay={(result) => {
+            void handlePay(result);
+          }}
+          onDismiss={() => {
+            setPayState(null);
+            setPayError(null);
+            // 收起面板不等于取消订单：座位仍是 `locked` + `pending`，点它还能回来继续付。
+            if (selectedShowId !== null) void loadSeatMap(selectedShowId, { background: true });
+          }}
+        />
+      ) : null}
+
+      {payState === null && orderSeat !== null ? (
+        <div className="page__notice" role="status">
+          {orderSeat.rowLabel}
+          {orderSeat.colLabel} 已锁定 ·{' '}
+          <button
+            type="button"
+            className="button"
+            onClick={() => {
+              void handleOrder(orderSeat);
+            }}
+            disabled={pendingSeatId !== null}
+          >
+            {pendingSeatId === orderSeat.id ? '下单中…' : '去支付'}
+          </button>
+        </div>
+      ) : null}
+
       <main className="page__main">
         {showsLoading ? <p className="seat-map__hint">场次加载中…</p> : null}
         {!showsLoading && shows.length === 0 && showsError === null ? (
@@ -469,6 +843,9 @@ export default function App() {
               loading={seatMapLoading}
               onSelect={handleSelectSeat}
               onCancel={handleCancelSeat}
+              onPay={(seat) => {
+                void handlePaySeat(seat);
+              }}
               pendingSeatId={pendingSeatId}
             />
           </>
