@@ -33,8 +33,14 @@ let seatPending: Record<number, boolean> = {};
 let orders: OrderItem[] = [];
 let nextOrderId = 100;
 
-/** 下单出口：默认 201；`already` 造 409 + 顶层摘要；`no-lock` 造 400。 */
-let createResult: 'ok' | 'already' | 'no-lock' = 'ok';
+/** 下单出口：默认 201；`already` 造 409 + 顶层摘要；`already-no-summary` 造 P2002 兜底（无摘要）；`no-lock` 造 400。 */
+let createResult: 'ok' | 'already' | 'already-no-summary' | 'no-lock' = 'ok';
+/** 网关请求直接抛错（网络中断 / 请求超时）：请求可能已到后端，前端不得断言「支付失败」。 */
+let payThrows = false;
+/** 扫描器停摆：`GET /api/orders` 不再关单，用来测轮询上限。 */
+let neverClose = false;
+/** 订单/票列表请求次数：用来证明轮询在上限后真的停手（不是「还在发但没人看」）。 */
+let listCalls = 0;
 /** 网关出口：默认成功；其余造对应失败。 */
 let payResult: 'success' | 'fail' | 'timeout' | 'not-found' | 'not-payable' | 'conflict' = 'success';
 let payCalls = 0;
@@ -98,7 +104,8 @@ const fetchMock = vi.fn(async (input: string, init?: RequestInit): Promise<Respo
   if (url === '/api/shows') return json({ shows: [SHOW] });
 
   if (url.startsWith('/api/orders')) {
-    sweepExpiredOrders();
+    listCalls += 1;
+    if (!neverClose) sweepExpiredOrders();
     const params = new URL(url, 'http://localhost').searchParams;
     const status = params.get('status');
     const items = orders.filter((order) => status === null || order.status === status);
@@ -107,6 +114,7 @@ const fetchMock = vi.fn(async (input: string, init?: RequestInit): Promise<Respo
 
   if (url === '/api/mock-gateway/pay') {
     payCalls += 1;
+    if (payThrows) throw new TypeError('Failed to fetch');
     const body = JSON.parse(String(init?.body ?? '{}')) as { orderId: number; result: string };
     const order = orders.find((row) => row.id === body.orderId);
 
@@ -140,6 +148,10 @@ const fetchMock = vi.fn(async (input: string, init?: RequestInit): Promise<Respo
   if (method === 'POST' && url.endsWith('/orders')) {
     if (createResult === 'no-lock') {
       return json({ error: { code: 'NO_ACTIVE_LOCK', message: '该座位没有你的有效锁' } }, 400);
+    }
+    if (createResult === 'already-no-summary') {
+      // P2002 兜底：错误体只有 `error`，没有顶层 `order` 摘要。
+      return json({ error: { code: 'ORDER_ALREADY_EXISTS', message: '你已为该座位下过单' } }, 409);
     }
     if (createResult === 'already') {
       const existing = makeOrder(SEAT_A3);
@@ -236,6 +248,9 @@ beforeEach(() => {
   nextOrderId = 100;
   createResult = 'ok';
   payResult = 'success';
+  payThrows = false;
+  neverClose = false;
+  listCalls = 0;
   payCalls = 0;
   payGate = null;
   fetchMock.mockClear();
@@ -296,6 +311,21 @@ describe('支付页：下单与三态回显', () => {
     expect(container.querySelector('.page__error')).toBeNull();
   });
 
+  it('重复下单但错误体没有摘要（P2002 兜底）：提示刷新，不硬开一个没有事实依据的面板', async () => {
+    createResult = 'already-no-summary';
+    const { container } = render(<App />);
+    await flush();
+
+    fireEvent.click(seatButton(container, 'A3'));
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: '去支付' }));
+    await flush();
+
+    expect(screen.queryByRole('heading', { name: '待支付' })).toBeNull();
+    // 矩阵原文的措辞：「该座位已有订单，请刷新」。
+    expect(screen.getByRole('alert').textContent).toContain('已有订单，请刷新');
+  });
+
   it('锁已失效（400 NO_ACTIVE_LOCK）：给出「重新选座」的提示，不进入面板', async () => {
     createResult = 'no-lock';
     const { container } = render(<App />);
@@ -341,6 +371,21 @@ describe('支付页：失败分支的措辞', () => {
     await flush();
 
     expect(screen.getByText('操作冲突，请稍后重试')).toBeTruthy();
+  });
+
+  it('网络异常：说「结果未知」，不把可能已成功的支付说成「支付失败」', async () => {
+    await openPanelByLocking();
+    payThrows = true;
+
+    fireEvent.click(screen.getByRole('button', { name: '模拟支付成功' }));
+    await flush();
+
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain('支付结果未知');
+    // 只断言错误条本身：页面里还有一个按钮文案叫「模拟支付失败」，不能把它当证据。
+    expect(alert.textContent).not.toContain('支付失败');
+    // 面板不动：状态没被前端改写，刷新后由后端说真相。
+    expect(screen.getByRole('heading', { name: '待支付' })).toBeTruthy();
   });
 
   it('结算在途时四个按钮全禁，且只发一次请求（重复点击不重复出票）', async () => {
@@ -393,6 +438,38 @@ describe('支付页：超时不等于已关闭', () => {
     await advance(2000);
     expect(screen.getByRole('heading', { name: '订单已关闭' })).toBeTruthy();
     expect(screen.getByText('支付超时，系统已关闭订单并释放座位。')).toBeTruthy();
+  });
+
+  it('轮询读到 closed 且 closed_at 早于 expires_at：文案是「支付失败」，不是「超时」', async () => {
+    await openPanelByLocking();
+
+    // 另一个标签页点了「失败」：订单当场关闭，closed_at 必然早于窗口到期。
+    const order = orders[0] as OrderItem;
+    order.status = 'closed';
+    order.closedAt = new Date(Date.now() + 1000).toISOString();
+
+    await advance(WINDOW_MS + 2000);
+
+    expect(screen.getByRole('heading', { name: '订单已关闭' })).toBeTruthy();
+    expect(screen.getByText('支付失败，座位已释放。')).toBeTruthy();
+    expect(screen.queryByText(/支付超时/)).toBeNull();
+  });
+
+  it('关单轮询上限 30 拍后停手并提示手动刷新，不假装成功', async () => {
+    await openPanelByLocking();
+    // 扫描器停摆：轮询每拍都问，但永远等不到 closed。
+    neverClose = true;
+
+    // 5s 窗口 + 31 拍（第 31 拍越界即停手）。
+    await advance(WINDOW_MS + 31_000);
+
+    expect(screen.getByRole('heading', { name: '待支付' })).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('还没等到关单结果');
+
+    // 停手是真的停了：再走 5 秒，列表请求数不再增长。
+    const callsAtCap = listCalls;
+    await advance(5000);
+    expect(listCalls).toBe(callsAtCap);
   });
 
   it('窗口已过但服务端迟迟不关单：界面保持待支付，且不谎称已关闭', async () => {

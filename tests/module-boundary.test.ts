@@ -47,6 +47,8 @@ const SHOW_VIA_ORM = /(?:prisma|tx|client)\.show\.[a-zA-Z]/;
 const ORDER_TABLES_VIA_ORM = /(?:prisma|tx|client)\.(?:order|ticket)\.[a-zA-Z]/;
 // 裸 SQL 里对 seat 表的读写。`ORDER BY "seat"` 这类不会出现，故只认 FROM / JOIN / UPDATE / INSERT INTO。
 const SEAT_VIA_RAW_SQL = /(?:FROM|JOIN|UPDATE|INTO)\s+"seat"/i;
+// 跨域 import：只看模块说明符，注释里提到路径不算。座位域 → 订单域一律不许（逆向允许）。
+const IMPORTS_ORDER_DOMAIN = /from\s+['"][^'"]*\/order\//;
 const SHOW_VIA_RAW_SQL = /(?:FROM|JOIN|UPDATE|INTO)\s+"show"/i;
 
 describe('表所有权（AGENTS.md：禁止跨模块直接读写对方的表）', () => {
@@ -58,6 +60,15 @@ describe('表所有权（AGENTS.md：禁止跨模块直接读写对方的表）'
   it('座位域不通过 ORM 访问 order / ticket 表 —— 锁的回收与关单是两个域', () => {
     const found = hits(readModule('seat'), ORDER_TABLES_VIA_ORM);
     expect(found, `座位域直读了订单域的表：\n${found.join('\n')}`).toEqual([]);
+  });
+
+  it('座位域不 import 订单域 —— 依赖方向单向，跨域拼接只能在组合根', () => {
+    // 上面那条只拦「拿 ORM 碰对方的表」。2.2b 的越界形态是另一路：座位上直接
+    // `import { findPendingSeatIds } from '../order/query.service'` —— 一行表访问都没有，
+    // 行为测试也全绿，但依赖方向已经反了（`epic-2-context.md`：订单域可依赖座位域，反之不许）。
+    // 所以这条读 import 说明符；实现由 `src/app.ts` 注入，见 `seat-map.routes.ts` 的端口声明。
+    const found = hits(readModule('seat'), IMPORTS_ORDER_DOMAIN);
+    expect(found, `座位域 import 了订单域：\n${found.join('\n')}`).toEqual([]);
   });
 
   it('订单域不通过 ORM 访问 show 表 —— 唯一例外是下单事务内取价', () => {

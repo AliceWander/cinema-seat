@@ -51,6 +51,20 @@ const POLL_INTERVAL_MS = 1000;
  */
 const MAX_LOCKS_PER_HOLDER = 4;
 
+/**
+ * 已关闭订单的成因：`closed_at` 早于 `expires_at` → 网关回 fail 当场关单；否则窗口到期被扫描关单。
+ *
+ * 两个值都来自后端，前端不碰本地时钟。之前这里只按「当前面板是点 timeout 打开的」猜成因，
+ * 于是另一标签页点「失败」把订单关掉时，这一侧会显示「支付超时」—— 把失败说成超时，
+ * 正是 spec 的 Always 里禁止的那类措辞错位。
+ */
+function closedReasonOf(order: OrderItem): 'fail' | 'timeout' {
+  const closedAt = order.closedAt === null ? Number.NaN : Date.parse(order.closedAt);
+  const expiresAt = Date.parse(order.expiresAt);
+  if (Number.isNaN(closedAt) || Number.isNaN(expiresAt)) return 'timeout';
+  return closedAt < expiresAt ? 'fail' : 'timeout';
+}
+
 /** 窗口到期后的关单轮询：每秒一次、最多 30 次（≥2.5 的 ≤5s 时延，留足抖动余量）。 */
 const CLOSE_POLL_INTERVAL_MS = 1000;
 const CLOSE_POLL_MAX_ATTEMPTS = 30;
@@ -522,7 +536,8 @@ export default function App() {
             setLockError(null);
             return;
           }
-          setLockError(`${label} 已有订单，但没能找回它，请刷新页面`);
+          // 矩阵原文：「摘要缺失（P2002 兜底）时提示『该座位已有订单，请刷新』」——按矩阵措辞。
+          setLockError(`${label} 已有订单，请刷新页面`);
           return;
         }
 
@@ -621,6 +636,9 @@ export default function App() {
           await openOrderById(order.id);
         } else if (error instanceof ApiError && error.code === API_ERROR_CODES.CONCURRENT_CONFLICT) {
           setPayError('操作冲突，请稍后重试');
+        } else if (!(error instanceof ApiError)) {
+          // 网络中断 / 请求超时：请求可能已经到达后端并完成结算，**不能**断言「支付失败」。
+          setPayError('网络异常，支付结果未知，请刷新页面确认订单状态');
         } else {
           setPayError(`支付失败：${errorMessage(error)}`);
         }
@@ -670,14 +688,14 @@ export default function App() {
           const item = response.items.find((row) => row.id === orderId);
           if (item === undefined || item.status === 'pending') return;
 
+          const reason = closedReasonOf(item);
           setPayState((current) => {
             if (current === null || current.order.id !== orderId) return current;
             return {
               order: item,
               phase: item.status,
               ticketId: current.ticketId,
-              closedReason:
-                item.status === 'closed' ? (current.closedReason ?? 'timeout') : current.closedReason,
+              closedReason: item.status === 'closed' ? (current.closedReason ?? reason) : current.closedReason,
             };
           });
           void loadSeatMap(item.showId, { background: true });
