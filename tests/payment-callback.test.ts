@@ -702,7 +702,7 @@ describe('结算的事务预算（statement_timeout，NFR-1）', () => {
   });
 });
 
-describe('ticket 表的两道物理闸（ADR-4 / NFR-4）', () => {
+describe('ticket 表的结构与索引（ADR-4 / NFR-4 / FR-11）', () => {
   it('索引形状：UNIQUE (order_id) 与 UNIQUE (seat_id, show_id)', async () => {
     const rows = await prisma.$queryRaw<{ indexname: string; indexdef: string }[]>`
       SELECT indexname, indexdef FROM pg_indexes
@@ -717,6 +717,19 @@ describe('ticket 表的两道物理闸（ADR-4 / NFR-4）', () => {
     // 「一座一票」：超卖的最终闸（全量唯一，不是偏索引）。
     expect(byName.get('ticket_seat_id_show_id_key')).toContain('UNIQUE');
     expect(byName.get('ticket_seat_id_show_id_key')).toContain('(seat_id, show_id)');
+  });
+
+  it('查票索引：holder_id 单列索引存在且不是唯一（FR-11 的 WHERE 正是它）', async () => {
+    const rows = await prisma.$queryRaw<{ indexdef: string }[]>`
+      SELECT indexdef FROM pg_indexes
+      WHERE schemaname = 'public' AND tablename = 'ticket' AND indexname = 'ticket_holder_id_idx'
+    `;
+
+    expect(rows).toHaveLength(1);
+    const indexdef = rows[0]?.indexdef ?? '';
+    expect(indexdef).toContain('(holder_id)');
+    // 一个人在同一场次可以持有多张票（不同座位）：唯一约束会把它变成「一场一票」。
+    expect(indexdef).not.toContain('UNIQUE');
   });
 
   it('票表不存金额、不存状态：列就是 order_id / show_id / seat_id / holder_id / created_at', async () => {

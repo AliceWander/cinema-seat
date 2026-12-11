@@ -1,6 +1,7 @@
 import { Prisma } from '../generated/prisma/client';
 import type { SeatStatus } from '../generated/prisma/enums';
 import { releaseLockedSeat } from '../seat/seat-release';
+import { readSeatStatuses } from '../seat/seat-status';
 import { config } from '../shared/config';
 import { prisma } from '../shared/db';
 
@@ -156,16 +157,6 @@ async function closeExpiredOrder(
   );
 }
 
-/** 一批订单的座位状态一次取齐（一条 IN 查询），不逐条查 —— 与座位图同一条 N+1 禁令。 */
-async function loadSeatStatuses(batch: ExpiredOrder[]): Promise<Map<number, SeatStatus>> {
-  const seatIds = [...new Set(batch.map((order) => order.seatId))];
-  const seats = await prisma.seat.findMany({
-    where: { id: { in: seatIds } },
-    select: { id: true, status: true },
-  });
-  return new Map(seats.map((seat) => [seat.id, seat.status]));
-}
-
 /**
  * `order-only` 的 warn 文案：四种情况分开写 —— 已售座位挂着 pending 订单是**数据不一致**，
  * 与「座位已删除」不是一回事，合并成一句会让人分不清该修数据还是修代码。
@@ -292,7 +283,9 @@ export async function sweepExpiredOrders(options: OrderSweepOptions = {}): Promi
 
     if (batch.length === 0) break; // 排空
 
-    const statusBySeatId = await loadSeatStatuses(batch);
+    // 座位状态问座位域要（`seat` 表归它所有）。这是快照读，不参与正确性：
+    // 读到 `locked` 才调状态机，状态机自己带条件更新，快照过期只会让它返回 false。
+    const statusBySeatId = await readSeatStatuses(batch.map((order) => order.seatId));
 
     for (const order of batch) {
       // 到点就不再启动新的一条：剩余留给下一拍，而不是把这一轮拖长。

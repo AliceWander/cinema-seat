@@ -148,5 +148,8 @@ model Ticket {
 
   @@unique([orderId])
   @@unique([seatId, showId])
+  /// 「我的票」按持票人查（FR-11，Story 2.6 的 `WHERE holder_id = ?`）。
+  /// 不是唯一约束：一个人在同一场次可以有多张票（不同座位）。
+  @@index([holderId])
   @@map("ticket")
 }

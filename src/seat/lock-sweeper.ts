@@ -3,6 +3,7 @@ import type { SeatStatus } from '../generated/prisma/enums';
 import { config } from '../shared/config';
 import { prisma } from '../shared/db';
 import { releaseLockedSeat } from './seat-release';
+import { readSeatStatuses } from './seat-status';
 
 /**
  * 到期锁回收（FR-3 / NFR-2 / ADR-2）：进程内 1s 周期扫描，单实例。
@@ -164,16 +165,6 @@ async function releaseExpiredLock(
   }
 }
 
-/** 一批锁的座位状态一次取齐（一条 IN 查询），不逐条查 —— 与座位图同一条 N+1 禁令。 */
-async function loadSeatStatuses(batch: ExpiredLock[]): Promise<Map<number, SeatStatus>> {
-  const seatIds = [...new Set(batch.map((lock) => lock.seatId))];
-  const seats = await prisma.seat.findMany({
-    where: { id: { in: seatIds } },
-    select: { id: true, status: true },
-  });
-  return new Map(seats.map((seat) => [seat.id, seat.status]));
-}
-
 /**
  * `ledger-only` 的 warn 文案：三种情况分开写 —— 已售座位挂到期锁是**数据不一致**，
  * 与「种子数据里的孤儿锁」不是一回事，合并成一句会让人分不清该修数据还是修代码。
@@ -302,7 +293,7 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
 
     if (batch.length === 0) break; // 排空
 
-    const statusBySeatId = await loadSeatStatuses(batch);
+    const statusBySeatId = await readSeatStatuses(batch.map((lock) => lock.seatId));
 
     for (const lock of batch) {
       // 到点就不再启动新的一条：剩余留给下一拍，而不是把这一轮拖长。
