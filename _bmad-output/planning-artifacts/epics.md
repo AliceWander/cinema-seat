@@ -270,6 +270,9 @@ So that 无需真实支付通道即可驱动三态支付流程。
 ### Story 2.3: 支付成功出票
 
 > **FR-8 · ADR-4 · NFR-4 · NFR-5 · 冲刺：Sprint 2**
+>
+> **交付方式**：由 Story 2.2 一并交付（原子事务不可拆，见 decision-log D-053）。
+> 本条保留为 FR-8 的可追溯锚点；实现与测试见 spec-2-2 与 tests/payment-callback.test.ts。
 
 As a 观众，
 I want 支付成功后系统原子出票，
@@ -286,6 +289,9 @@ So that 我拿到确定的票，不会出现「钱付了座位没了」或「座
 ### Story 2.4: 支付失败回调释放
 
 > **FR-9 · ADR-4 · 冲刺：Sprint 2**
+>
+> **交付方式**：由 Story 2.2 一并交付（原子事务不可拆，见 decision-log D-053）。
+> 本条保留为 FR-9 的可追溯锚点；实现与测试见 spec-2-2 与 tests/payment-callback.test.ts。
 
 As a 系统，
 I want 收到 fail 回调时回收座位、清除锁、关闭订单，
