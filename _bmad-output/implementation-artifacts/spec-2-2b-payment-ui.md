@@ -4,7 +4,7 @@ type: 'feature'
 created: '2026-12-12'
 status: 'in-review'
 route: 'dispatch'
-review_loop_iteration: 1
+review_loop_iteration: 2
 baseline_commit: '9b5c2ff'
 context:
   - '{project-root}/AGENTS.md'
@@ -164,6 +164,17 @@ context:
   ② 在关单轮询里加一段「本地时钟到点就 `setPayState(phase:'closed')`」→
   「窗口已过但服务端迟迟不关单」变红，撤掉后复绿 —— 这条钉住「前端不得自行判定已关闭」。
 
+**评审轮补充（2026-12-12，round 2）。** 2 条 patch（详见 `## Review Triage Log` Round 2）：
+
+- **`openOrderPanel` 打开 closed 订单时按后端时间戳算成因**：409 摘要找回与 NOT_PAYABLE 恢复
+  是轮询照不到的两条路，成因不能靠面板兜底猜。测试 292 条里新增的 2 条（超时被找回 / 失败被找回）
+  钉住它；反向验证：回退该行 → 超时用例红。
+- **边界契约补动态 `import()` 一路**：`from` 语法之外的越界形态。反向验证：注入动态 import → 红。
+- 顺带钉死一个「看起来像反模式但不是」的点（Triage #3）：直连路径按点击判成因、轮询路径按
+  时间戳判成因——两条路径的因果信息来源不同，各自都用最可靠的那个。
+
+**测试数复评：290 → 292**（`app-pay.dom` 18 → 20）。
+
 **评审轮补充（2026-12-12，round 1）。** 10 条 patch、2 条 defer、4 条 false，逐条见 `## Review Triage Log`。
 代码侧改了四处：
 
@@ -202,6 +213,19 @@ context:
   支付面板；点自己已锁的座位仍是取消（1.4b 不变）」。
 
 ## Review Triage Log
+
+### Round 2（2026-12-12）· 复核 round 1 的 patch（只审 diff，三路）
+
+5 条结论：**2 patch、3 false**。round 1 的 10 条 patch 逐条重审：8 条直接通过，
+2 条挖出延伸问题（下表 #1、#2）。
+
+| # | 路 | 发现 | 判定 | 处置 |
+|---|---|---|---|---|
+| 1 | 边界 | `openOrderPanel` 恒置 `closedReason: null`。409 摘要找回（`handleOrder` → `openOrderById`）与 `ORDER_NOT_PAYABLE` 恢复重读都可以把 **closed** 订单装进面板，而关单轮询只在 `phase='pending'` 时跑、救不了这两条路；`closedReason=null` 被面板兜底渲染成「支付失败，座位已释放」——扫描关单（真超时）的订单就被说错了。与 round 1 #4 是同一类病（前端替后端断言事实），换条入口还活着 | patch（medium） | `openOrderPanel` 打开 `closed` 订单时按 `closedReasonOf(item)` 算成因；新增 2 条用例（超时被找回 / 失败被找回，409 mock 改为复用预置订单）；**反向验证**：把该行回退成 `null` → 超时用例红，恢复后复绿 |
+| 2 | 验证缺口 | round 1 新增的边界契约只认 `from`；动态 `await import('../order/…')` 没有关键字 `from`，一行绕过——契约名是「座位域不 import 订单域」，声称的范围比实际宽 | patch（low） | 补 `IMPORTS_ORDER_DOMAIN_DYNAMIC`（`import\s*\(\s*['"][^'"]*\/order\/`）并入同一条契约；**反向验证**：向 `seat-map.service.ts` 注入一行动态 import → 红，移除后复绿 |
+| 3 | 盲审 | `handlePay` 直连路径的 `closedReason` 仍按「这次点的是不是 timeout」判——形似 round 1 #4 删掉的反模式 | false | 直连路径**有**因果事实：点击的就是网关裁决，后端 200 确认。且 `result='timeout'` + `status='closed'` 不可达（timeout 出口后端不关单；已关单则 409 `ORDER_NOT_PAYABLE`）。反方向的反例反而证明它对：窗口已过但扫描未到 + 用户点「失败」→ `closed_at > expires_at`，按时间戳会误判成「超时」，按点击判才是对的。**两条路径各用各自最可靠的信号**（直连 = 点击，轮询 = 时间戳），不改 |
+| 4 | 盲审 | `closedReasonOf` 在 `closedAt=null`（closed 却无时间戳）时兜底 `'timeout'`，是一次静默猜测 | false | 后端两条关单路径（网关 fail 当场关、2.5 扫描）都写 `closed_at`，该分支不可达；防御分支总要选一边，且两个调用点的 `status` 已确认是 `closed` |
+| 5 | 边界 | 关单轮询读到 `item === undefined`（订单被翻页挤出首页）时静默 `return`，继续轮询到上限 | false | 上限 30 拍兜住、停手后提示手动刷新，与「不假装成功」一致；「挤出首页」属 2.6 的分页语义，本故事不扩（个人订单量下 100 条封顶够用） |
 
 ### Round 1（2026-12-12）· 盲审 / 边界 / 验证缺口三路
 
@@ -245,8 +269,12 @@ context:
 - `npm run typecheck` -- expected: 无 TS 错误
 - `npm test` -- expected: 既有 266 项全绿 + `tests/app-pay.dom.test.tsx` 全绿
 
-**Actual (2026-12-12)：** `npm run typecheck` 无错；`npm test` = **18 文件 / 285 项全绿**
-（既有 266 + `tests/app-pay.dom.test.tsx` 14 + `tests/seat-map.test.ts` 的 `pending` 用例 5）。
+**Actual (2026-12-12)：** `npm run typecheck` 无错；`npm test` = **18 文件 / 292 项全绿**
+（round 1 后 290 + round 2 的 `app-pay.dom` 用例 2）。
+
+> **环境备注（2026-12-12 round 2）**：WorkBuddy 会话的 bash 沙箱里 vitest 的 forks/threads 池
+> worker 初始化会断（`__vitest_worker__` 状态丢失，全套件 0 test 失败）；同机器 PowerShell 默认池
+> 与 bash + `--pool=vmThreads` 均正常。全量验证以 PowerShell 默认池为准；沙箱内迭代用 vmThreads。
 
 **Manual checks:**
 - 真浏览器（`npm run dev`）：锁座 → 出现操作条 → 去支付 → 模拟成功 → 显示票号，座位图该格变「已售」
