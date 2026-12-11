@@ -36,3 +36,13 @@
 - 锁转订单必须在同一事务内原子接管（置 `released_at`），回收扫描器只扫未被订单接管的锁，否则座位域与订单域对「这把锁归谁管」各执一词（ADR-2 / FR-10）。
 
 <!-- /bmad:context -->
+
+## 迁移文件与释放顺序（受管块之外的补充规则，`bmad-project-context` 刷新不会覆盖）
+
+**已应用的迁移不可修改，注释也算在内。** `prisma/migrations/**/migration.sql` 一经应用就是历史记录，元数据只能由 `prisma migrate deploy` 写；禁止 `UPDATE _prisma_migrations`（含只动 `checksum`）—— 那会让本地自洽、他人机器报 `migration ... was modified after it was applied`，把真实漂移掩盖成假一致。
+
+**注释偏差写进 `schema.prisma` 或 `README`，不回改迁移。** 评审发现「迁移头注释与实际索引形状不符」时，正确处置是改 `prisma/schema.prisma` 的模型注释与 `README` 迁移段；迁移文件一个字都不动。要求「注释必须与实际行为对齐」与「迁移不可改」不再冲突，因为对齐的落点不在迁移文件里（根因与处置见 `decision-log.md` D-044）。
+
+**确需改已应用的 DDL**：新建一条迁移（`IF NOT EXISTS` 幂等），或按「`DROP` 对象 → 删除迁移记录 → `migrate deploy` 重建」处理，让记录由官方路径产生。
+
+**释放锁的顺序：先账本后座位，同一事务。** 置 `lock.released_at` 与 `seat locked → available` 必须在同一事务里，且先置账本；反过来会让「座位已可选、锁仍有效」的半态对下一个请求可见，同一座位出现两个持有者（FR-2 / NFR-1）。座位这一跳统一走 `src/seat/seat-release.ts` 的 `releaseLockedSeat`；账本置位的 WHERE、成功判据与失败处置按各自契约写在调用方，不要参数化成通用释放函数（`decision-log.md` D-049）。

@@ -12,8 +12,9 @@ import { releaseLockedSeat } from './seat-release';
  *    `TIMESTAMP(3)` 无时区，若用 SQL 的 `now()`（timestamptz）比较，东八区会差 8 小时
  *    （deferred-work 第 3 条）。所以 `now` 是可注入的 `Date`，不是「读库时间」。
  * 2. **只扫 `released_at IS NULL`**（ADR-2：只回收未被订单接管的锁），已释放 / 已接管的行不碰。
- * 3. **成功判据全在 DB**：账本条件更新影响 1 行 **且** `transitionSeat(locked→available)` 返回 true，
- *    两步同一事务；任一不成立整条回滚。进程内没有任何锁参与正确性判定。
+ * 3. **成功判据全在 DB**：账本条件更新影响 1 行 **且** 座位放回可选（`releaseLockedSeat`，
+ *    内部即 `transitionSeat(locked→available)`）返回 true，两步同一事务；任一不成立整条回滚。
+ *    进程内没有任何锁参与正确性判定。
  *
  * **时效口径**：正常锁的回收只由 `config.lockSweepIntervalMs`（1s 周期）与总预算决定 ——
  * 单批单条的正常路径在「到期点 + 一个周期」内完成。跨轮退避**只**作用于「这一条已经失败或跳过」

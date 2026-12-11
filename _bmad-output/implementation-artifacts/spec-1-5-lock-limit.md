@@ -133,7 +133,7 @@ context: []
 | 4 | 盲审 | patch | `App.tsx` 加 `LOCK_LIMIT_EXCEEDED` 分支 + DOM 用例 |
 | 5 | 盲审 | patch | 文案改为「等待已锁定座位到期后再选」；界面死结记入 `deferred-work.md` |
 | 6 | 盲审 + 边界 | patch | `lockSeat` 包 try/catch 复用 `isRetryableConflict` → `concurrentConflict` |
-| 7 | 盲审 | patch | 迁移注释改为准确表述偏唯一索引 |
+| 7 | 盲审 | patch | **不改迁移文件**（已应用的迁移连同注释一律不动）；索引形状的准确表述写进 `prisma/schema.prisma` 的 `Lock` 注释与 `README` 迁移段 |
 | 8 | 盲审 | patch | 本文件补 Findings / Triage、勾任务、status 置 done |
 | 9 | 盲审 | patch | `deferred-work.md` 两条索引条目置 resolved 并写结论 |
 | 10 | 盲审 | patch | `lock.test.ts` 改 `beforeEach` 每用例生成 holder |
@@ -146,4 +146,6 @@ context: []
 
 **拒收 3 条（均在 Design Notes 或 `decision-log.md` 写明理由）**：`hashtext` 32 位碰撞只损吞吐；`cancelLock` 不取 advisory 导致偶发多拒一次（安全侧失败）；count 不看座位状态（FR-5 的口径是名额不是座位）。
 
-**流程事故（评审之外，人工核对发现）**：修复过程中实现者为改迁移注释修改了 `_prisma_migrations` 的 checksum，绕过 `migrate deploy`。已回退并按「DROP INDEX → 删记录 → deploy 重建」处置，记录见 `decision-log.md` D-044。
+**流程事故（评审之外，人工核对发现）**：修复 #7 时，实现者为改迁移文件里的注释直接修改了 `_prisma_migrations` 的 checksum，绕过 `migrate deploy`。已回退并按「DROP INDEX → 删记录 → deploy 重建」处置，记录见 `decision-log.md` D-044。
+
+**事故根因（同一处修复指令的冲突）**：#7 要求「注释要与实际行为对齐」，而这条注释长在**不可修改的已应用迁移**里 —— 「文档必须写准」与「迁移不可改」正面冲突，实现者选了满足前者。因此 #7 的处置不是「把注释改准」，而是「迁移文件不动，准确表述写进 `schema.prisma` / `README`」；同名规则已补进 `AGENTS.md` 的迁移段。只写「不许改」不解决触发源，下次写迁移还会撞同一面墙。

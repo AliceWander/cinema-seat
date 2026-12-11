@@ -164,7 +164,7 @@ cinema-seat/
 ├── src/                     ✅ 应用源码（模块化单体）
 │   ├── app.ts               # Express 装配：/health、座位域路由、404 与错误中间件
 │   ├── server.ts            # 启动与优雅关闭（先停回收扫描器，再关连接）
-│   ├── seat/                # 座位域：seat-map.*、lock.*、lock-sweeper.ts（1s 到期回收）、seat-state.ts（状态机唯一入口）、params.ts
+│   ├── seat/                # 座位域：seat-map.*、lock.*、lock-sweeper.ts（1s 到期回收）、seat-state.ts（状态机唯一入口）、seat-release.ts（释放共用的一步）、params.ts
 │   ├── shared/              # 跨域共享：config.ts、db.ts、errors.ts、identity.ts
 │   ├── order/               ⬜ Epic 2：下单、出票、支付回调
 │   ├── ops/                 ⬜ Epic 3：监控、强制回收/作废、对账

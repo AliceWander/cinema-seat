@@ -55,9 +55,9 @@
   evidence: #69 的修复需要给 `web/src/App.tsx` 加请求序号守卫。1.4 的需求原文（`claims-Y.md`）限定「只做后端接口和测试，前端界面这次不动」，所以合并进来的 1.4 没有触碰 `web/src/App.tsx`（只给 `api.ts` 的错误码表加了一行）。**1.4b 已修**：`writeSeq` + `pendingWriteRef`，`finally` 按「本次写请求序号是否仍是当前序号」收尾，而不是比对场次 id —— 只比场次会被 A→B→A 骗过（旧请求回来时场次 id 又对上了）。`beginSeatWrite` 读 ref 而非 state，同一 tick 的两次点击也只会放行一次。用例见 `tests/app-lock.dom.test.tsx` 的「#69 旧场次的写请求收尾，不清掉新场次的在途标记」。
 
 - source_spec: `decision-log.md` D-027 / `_bmad-output/implementation-artifacts/epic-1-context.md`
-  status: open（实验结束后的重构，技术债）
-  summary: 「释放一把锁」现在有两份各自独立的实现：`cancelLock`（`src/seat/lock.service.ts`）与 `releaseExpiredLock`（`src/seat/lock-sweeper.ts`）。
-  evidence: 两者都是「账本条件更新置 `released_at` → `transitionSeat(locked → available)` → 同一事务」，但 WHERE 条件、成功判据（取消用 `>= 1`，扫描用 `== 1`）、失败后的处理都各写一份。这是 D-027 刻意留下的：实验期间两边必须独立编码、互不引用，所以直到合并提交 `3be13ea` 才第一次出现在同一个代码库里。合并时没有顺手重构，为的是让「实验 A 的原始实现」保持可对照。做 Epic 2（支付失败释放、订单超时关单，还会再写两处释放）之前应先抽出共用的释放函数，并用现有的 27 + 31 例用例守住行为不变。
+  status: resolved（提交 `7ef4431`，决策见 `decision-log.md` D-049）
+  summary: 「释放一把锁」曾有两份各自独立的实现：`cancelLock`（`src/seat/lock.service.ts`）与 `releaseExpiredLock`（`src/seat/lock-sweeper.ts`）。
+  evidence: 两者都是「账本条件更新置 `released_at` → `transitionSeat(locked → available)` → 同一事务」，但 WHERE 条件、成功判据（取消用 `>= 1`，扫描用 `== 1`）、失败后的处理都各写一份。这是 D-027 刻意留下的：实验期间两边必须独立编码、互不引用，所以直到合并提交 `3be13ea` 才第一次出现在同一个代码库里。合并时没有顺手重构，为的是让「实验 A 的原始实现」保持可对照。**已抽**：只抽「账本置位后放开座位」这一步（`src/seat/seat-release.ts` 的 `releaseLockedSeat`），批量取锁、WHERE、成功判据、错误映射与 warn 文案全部留在原处 —— 这三处两边本来就该不同，参数化会把「凭什么算释放成功」藏进布尔返回值（D-049）。**行为不变的证据**：`npm run typecheck` 干净、`npm test` 12 文件 161 项全绿，`tests/cancel-lock.test.ts` 的 27 例与 `tests/concurrency/lock-timeout.test.ts` 的 31 例断言一行未改。Epic 2 的支付失败释放与订单超时关单直接复用这一步。
 
 ## Deferred from: code review of spec-1-3-lock-timeout-release (2026-12-11)
 
