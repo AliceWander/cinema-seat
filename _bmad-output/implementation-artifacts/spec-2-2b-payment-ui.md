@@ -2,7 +2,7 @@
 title: 'Story 2.2b 支付页与 mine 跨域合并'
 type: 'feature'
 created: '2026-12-12'
-status: 'in-review'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 2
 baseline_commit: '9b5c2ff'
@@ -264,6 +264,10 @@ context:
 **为什么支付按钮只暴露 mock 网关。** 真实支付网关不在本系统范围内（FR-7 明确是模拟网关）。前端调 `POST /api/mock-gateway/pay` 时把 `result` 交给按钮，等于把「网关怎么决定」显式化 —— 答辩时能指着按钮说「这里模拟的是网关的选择」，而不是藏在代码里的一个常量。
 
 ## Verification
+
+**验收记录（2026-12-12，人方 `npm run dev` 真机点验）：** 主路径（锁座 → 去支付 → 模拟支付成功 →
+票号 + 座位变已售）、失败分支、超时语义（不回调保持 pending、扫描关单后自动切「支付超时」）、
+刷新恢复、双标签页全部通过。状态自此置 `done`。
 
 **Commands:**
 - `npm run typecheck` -- expected: 无 TS 错误
