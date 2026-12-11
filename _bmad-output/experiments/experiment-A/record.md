@@ -14,7 +14,7 @@
 | X 组 | Story 1.3 锁座超时释放 → `main` 上 `2eb39d3`（feat）+ `9c42567` / `7f02e33` / `d089a52`（三轮修复） |
 | Y 组 | Story 1.4 主动取消锁座 → 分支 `experiment/baseline-Y`，tag `experiment-A-Y-sealed` @ `16d273a`，已封存不再改动 |
 | 顺序 | 先 Y（13:49 建分支）封存，后 X（14:36 起）—— 符合 D-034 |
-| 交叉污染校验 | `git log experiment/baseline-Y` 全部提交早于 X 组首个提交；X 组 `src/` 无任何对 Y 分支模块的引用（Y 独有的 `cancelLock` / `NOT_LOCK_HOLDER` 在 main 上不存在） |
+| 交叉污染校验 | `git log experiment/baseline-Y` 全部提交早于 X 组首个提交；X 组 `src/` 无任何对 Y 分支模块的引用（Y 独有的 `cancelLock` / `NOT_LOCK_HOLDER` 在 main 上不存在）。**核对时点**：1.3 收尾提交 `b77bec3`；其后 1.4 于合并提交 `3be13ea` 并入 `main`，`main` 上自此才有这两个符号 |
 
 ## 1. 时间线（分钟）
 
@@ -115,3 +115,7 @@ X 组在履约过程中撞出 3 个既有问题：`tests/global-setup.ts` 只在
 - **1.4 正式落地**：`experiment/baseline-Y` 的实现可直接合并，但合并时必须补三件事（Y 组无此要求）：README 的接口清单与测试计数、`tests/cancel-lock.test.ts` 移入 `tests/`（现位置正确，但按 AGENTS.md 应评估是否属并发类）、以及 `deferred-work.md` 中「1.4 取消锁会重构同一段」那条已不成立需复核。
 - **难度表修正**：`epics.md` 的六项代理指标补一项「是否引入后台调度或生命周期」，并在 S2 排期时按此重估 2.5（订单超时关单）——它同样引入后台扫描，实际难度会显著高于 1.4。
 - **评审基线修正**：后续故事评审不再以「发现条数」横向比较，改为比较「同一 claims 下发现的**实质缺陷**条数」，把「文档—代码失配」单列一档。
+
+### 执行记录（2026-12-11 追加，不改动上面的实测数字）
+
+- **1.4 合并已执行**：合并提交 `3be13ea`（`--no-ff`，无冲突，封存分支与 tag 未动）。三项的处置结论与依据见 `_bmad-output/implementation-artifacts/deferred-work.md` 对应条目，决策记录见 `decision-log.md` D-041。合并后 `npm test` 为 11 文件 / 118 项全绿；本文件 §2 的 M3 / M8 两行仍是**实验当时**在各自分支上的实测值（X 91 项、Y 89 项），不随合并改写。

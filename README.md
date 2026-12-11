@@ -1,7 +1,7 @@
 # 电影票选座系统
 
 > 软件项目管理 · BMAD-Method 与多智能体敏捷开发 · 课程作业
-> 当前阶段：**第 3 周 · Story 1.1–1.3 已落地，实验 A（规划深度对照）已完成并封存对照组**
+> 当前阶段：**第 3 周 · Story 1.1–1.4 已落地（1.4 为实验 A 对照组的实现合入），实验 A（规划深度对照）已完成并封存对照组**
 
 ## 1. 项目简介
 
@@ -21,8 +21,8 @@
 | 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
 | 方案 · 项目上下文 | ✅ 完成 | `AGENTS.md`：12 条实现规则（交付前改名为 `project-context.md`） |
 | 方案 · 冲刺规划 | ✅ 完成 | `sprint-status.yaml`：14 条故事全部 `backlog`（过程证据起点） |
-| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收（10 文件 / 91 项测试全绿，含 N=100 并发、P95、1s 回收周期与进程关停顺序） |
-| 实验 A · 规划深度对照 | ✅ 完成 | X = Story 1.3（完整规划），Y = Story 1.4（仅口述需求，封存于 `experiment/baseline-Y`）；记录见 `_bmad-output/experiments/experiment-A/` |
+| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收、1.4 主动取消（11 文件 / 118 项测试全绿，含 N=100 并发、P95、1s 回收周期与进程关停顺序） |
+| 实验 A · 规划深度对照 | ✅ 完成 | X = Story 1.3（完整规划），Y = Story 1.4（仅口述需求，封存于 `experiment/baseline-Y`）；记录见 `_bmad-output/experiments/experiment-A/`。实验结束后 Y 的实现原样合入 main（`3be13ea`） |
 | 复盘与交付 | 🟡 进行中 | `retrospective.md`：度量表 + 实验 A 结论（难度相当性实测不成立） |
 
 > 本节随课程推进同步更新。仓库中未出现的产物，即代表尚未生成——不以计划代替事实。
@@ -38,9 +38,9 @@
 - 模型：DeepSeek-V4.1-Flash（全部会话与子代理同模型，未切换）
 
 **使用范围**
-- 全部规划产物（brief、PRD、架构脊柱、epics、`AGENTS.md`、`sprint-status.yaml`）由工作流生成、人方逐条审阅与改写；否决与实质修改记在 `decision-log.md`（40 条中 28 条属否决/实质修改）。
+- 全部规划产物（brief、PRD、架构脊柱、epics、`AGENTS.md`、`sprint-status.yaml`）由工作流生成、人方逐条审阅与改写；否决与实质修改记在 `decision-log.md`（41 条中 28 条属否决/实质修改）。
 - 实现：Story 1.1–1.3 的代码与测试由实现子代理写出，人方逐条裁定评审发现（每故事三轮、每轮 3–4 路并行评审）。
-- 实验 A 的对照组（Story 1.4）由**仅收到一段口述需求**的独立子代理在 `experiment/baseline-Y` 分支实现并封存，条件与结论见 `_bmad-output/experiments/experiment-A/record.md`（含混杂因素登记）。
+- 实验 A 的对照组（Story 1.4）由**仅收到一段口述需求**的独立子代理在 `experiment/baseline-Y` 分支实现并封存，条件与结论见 `_bmad-output/experiments/experiment-A/record.md`（含混杂因素登记）。实验结束后该实现**原样合并**进 main（`3be13ea`），合并时只补文档、不改封存分支上的代码。
 - 未由 AI 代做的部分：选题、范围取舍、四条 ADR 的最终选择、全部否决判定、实验设计。
 
 **关键会话记录**
@@ -75,11 +75,15 @@ npm run dev
 - 只读接口：`GET /api/shows`、`GET /api/shows/:showId/seats`
 - 锁座接口：`POST /api/shows/:showId/seats/:seatId/lock`，需带头 `X-Client-Id`（8–64 位 `[A-Za-z0-9_-]`）；成功 201，座位非可选 409（`SEAT_NOT_AVAILABLE`），座位不在该场次 404（`SEAT_NOT_FOUND`）
   - 400（`INVALID_ARGUMENT`）：缺 `X-Client-Id`、头形状非法（长度不在 8–64 或含其它字符）、`showId`/`seatId` 不是正整数 —— 这些请求都不触达数据库
+- 取消锁接口（Story 1.4）：`DELETE /api/shows/:showId/seats/:seatId/lock`，与锁座同一个头 `X-Client-Id`，400 的三种情况与锁座同序同口径
+  - 成功 200，座位立即回到 `available`，他人可以马上再锁；已到期但尚未被扫描器回收的本人锁同样可以取消
+  - 解他人的锁 403（`NOT_LOCK_HOLDER`）；没有本人有效锁可取消 409（`SEAT_NOT_AVAILABLE`，重复取消也是 409，不做幂等）；并发冲突（死锁 / 事务超时）409，可重试
+  - **界面尚未接入**：选座页目前没有取消按钮，只能用 `curl -X DELETE -H "X-Client-Id: <锁座时用的值>" ...` 调用
 - 独立启动：`npm run dev:api` / `npm run dev:web`；测试 `npm test`（需库可达，缺失表时自动补迁移）；类型检查 `npm run typecheck`
 
 `DATABASE_URL` 没有默认值：缺失或空白时，服务与测试都在导入阶段直接失败，并提示执行 `cp .env.example .env`（`.env` 不入库）。唯一宽容的点是 `prisma generate` —— `postinstall` 早于 `cp .env`，而生成不需要真库；`migrate` / `db seed` 仍会自己要求真实连接串（这条不对称是有意的，见 `prisma.config.ts`）。数据库不可达时接口直接失败，不使用 mock/SQLite 顶替。
 
-当前故事（1.2 + 1.3）已能点选可选座位锁座：成功后座位乐观置灰、409 显示「已被选择」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。锁 TTL=120s，到期后由进程内 1s 周期扫描器自动回收（`src/seat/lock-sweeper.ts`，ADR-2）：座位回到 `available`、账本置 `released_at`；座位已售或本就空闲时只清账本、不改座位状态。身份是前端 `localStorage` 的 `clientId`，不防伪造，1.5 的限购口径为「同一浏览器」。
+当前故事（1.2 + 1.3）已能点选可选座位锁座：成功后座位乐观置灰、409 显示「已被选择」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。锁 TTL=120s，到期后由进程内 1s 周期扫描器自动回收（`src/seat/lock-sweeper.ts`，ADR-2）：座位回到 `available`、账本置 `released_at`；座位已售或本就空闲时只清账本、不改座位状态。身份是前端 `localStorage` 的 `clientId`，不防伪造，1.5 的限购口径为「同一浏览器」。主动取消（1.4）目前只有后端接口，界面尚未接入。
 
 **手工释放被锁的座位**（演示自救；正常情况下 1.3 的扫描器已自动处理）：锁表只是账本、座位状态才是真相，两步都要写。先查要放的锁：
 
@@ -163,13 +167,14 @@ cinema-seat/
 │   ├── error-code-contract.test.ts ✅ web 与后端错误码键集双向相等（禁止手抄漂移）
 │   ├── seat-map.test.ts     ✅ 座位图接口与边界（supertest + Vitest）
 │   ├── lock.test.ts         ✅ 锁座 I/O 矩阵 + 非法跃迁 + 偏索引兜底 + P95
+│   ├── cancel-lock.test.ts  ✅ 取消锁 I/O 矩阵 + 归属 403/409 判定顺序 + 取消与锁座并发交错（Story 1.4）
 │   ├── concurrency/lock-mutex.test.ts ✅ N=100 并发抢同座（NFR-1）
 │   ├── concurrency/lock-timeout.test.ts ✅ 到期回收 I/O 矩阵 + 1s 周期时效 + 重入保护（NFR-2）
 │   ├── seat-map.dom.test.tsx ✅ 三态 class 互斥与 CSS 契约（jsdom）
 │   ├── app-lock.dom.test.tsx ✅ 轮询可见性、锁座反馈、后台失败不弹错误条（jsdom）
 │   ├── client-id.test.ts    ✅ 前端 clientId 与后端校验形状同源
 │   └── seat-contract.test.ts ✅ 座位状态枚举契约（后端 enum ↔ web 类型 ↔ CSS）
-├── decision-log.md          ✅ 人机决策日志（40 条，其中 28 条否决/实质修改）
+├── decision-log.md          ✅ 人机决策日志（41 条，其中 28 条否决/实质修改）
 ├── retrospective.md         ✅ 复盘报告（度量表 + 实验 A 结论）
 └── docs/                    ⬜ 待建：ai-sessions/ 存放各工作流会话记录
 ```
