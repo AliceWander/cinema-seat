@@ -104,7 +104,7 @@ context:
 
 ## Spec Change Log
 
-- **2026-12-11（评审 #20 收尾，待人类确认）：** 冻结块 `Approach` 与 `Always` 原文写「先 `FOR UPDATE` 确认座位仍是 `locked`」，实现是**接管成功之后**才校验 `status`（判定链见 `## Design Notes` 首段）。已把措辞改为与实现一致（`FOR UPDATE` 只判存在性与归属 → 账本置位 → 校验 `status` → 插订单）。属**顺序澄清**，Intent 与失败语义（400 `NO_ACTIVE_LOCK` / 409 `SEAT_NOT_LOCKED` / 409 `ORDER_ALREADY_EXISTS`）一字未变；按 BMAD 纪律冻结块只应由人方重议后改，故此处留痕待确认，如不认可可原样回退该两行。
+- **2026-12-11（评审 #20 收尾；2026-12-12 人方追认）：** 冻结块 `Approach` 与 `Always` 原文写「先 `FOR UPDATE` 确认座位仍是 `locked`」，实现是**接管成功之后**才校验 `status`（判定链见 `## Design Notes` 首段）。已把措辞改为与实现一致（`FOR UPDATE` 只判存在性与归属 → 账本置位 → 校验 `status` → 插订单）。属**顺序澄清**，Intent 与失败语义（400 `NO_ACTIVE_LOCK` / 409 `SEAT_NOT_LOCKED` / 409 `ORDER_ALREADY_EXISTS`）一字未变。**程序上做错了**：冻结块应先提议、由人方改，本次是先改后问（见 `decision-log.md` D-057）。人方已于 2026-12-12 接受该改动、不回退，并立规「冻结块可以提议，不能直接改」，本段留痕不删；如需回退只需还原 `Approach` / `Always` 两行，不影响任何代码与测试。
 
 ## Review Triage Log
 
