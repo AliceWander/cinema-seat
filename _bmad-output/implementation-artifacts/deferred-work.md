@@ -128,7 +128,7 @@
 以下为 2.2 评审（盲审 + 边界 2 层）拆出的遗留（2026-12-11）。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-2-2-mock-payment-gateway.md`
-  status: open（待人类裁定进度账）
+  status: resolved（人类裁定选 ①，两条已标 `done` 并注明由 2.2 一并交付，见 `decision-log.md` D-053）
   summary: 2.2 已交付「支付成功出票」与「支付失败释放」，但 `sprint-status.yaml` 的 `2-3-payment-success-ticketing` 与 `2-4-payment-fail-release` 仍是 `backlog`。
   evidence: 出票（`ticket` 表 + `settlePayment` 的 success 三步）与失败释放（fail 两步）都在 2.2 的 diff 里，两条故事的实际工作量为零。留 `backlog` 会让 sprint 状态与代码不一致（评分红线「文档与代码不一致」），也会让人误以为还有两条未开工的故事。处置：由人类决定是标 `done` 并注明「由 2.2 一并交付」，还是把两条故事重定义为 2.2 之外的增量（例如 2.3 只做「票查询口径」）。这项工作流不替人类改写进度账。
 
