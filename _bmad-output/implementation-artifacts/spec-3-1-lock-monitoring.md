@@ -2,7 +2,7 @@
 title: 'Story 3.1 锁座实时监控（持锁列表 + /health 聚合健康）'
 type: 'feature'
 created: '2026-12-12'
-status: 'draft' # 冻结块已由人方批准；本状态仅表示 Tasks & Acceptance / Code Map 待 step-02 补齐
+status: 'ready-for-dev' # 冻结块 2026-12-12 人方批准；评审 5 处矛盾经人方授权后已同步
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: 'd3bd434'
@@ -31,9 +31,9 @@ context:
 - 运营接口的身份只认 `X-Operator-Token` 请求头，令牌与 `config.operatorToken` 全等比对；缺失或不匹配一律 403 `OPERATOR_UNAUTHORIZED`，响应不区分「没带」与「带错」（不泄漏令牌存在性）。
 - 持锁列表只经座位域的查询函数取数（组合根注入），`src/ops/` 禁止直接拿 ORM 碰 `lock` / `seat` / `order` 表；扫描器统计只经 `getLockSweeperStats` / `getOrderSweeperStats` 读，`src/ops/` 不 import 两个 sweeper 的内部状态变量。
 - `/health` 是机器探针：不要求运营令牌、响应里**不出现** holder_id / 座位号等明细，只有统计数字、计数与布尔。
-- 剩余秒数由服务端按 `expires_at` 与数据库会话时钟算出后下发；过期与否同样由服务端判（`expired` 布尔），客户端不算。
+- 剩余秒数由服务端按 `expires_at` 与应用进程当前时间算出后下发；过期与否同样由服务端判（`expired` 布尔），客户端不算。
 - 列表按 `expires_at` 升序（最先过期 / 最可能卡死的排最前），响应含 `total`；本故事不做分页参数（持锁上限 = `maxLocksPerHolder × 座位数`，课程规模下无界增长不可达，1.2 评审已裁）。
-- `/health` 的 degraded 判据只来自三个可观测信号：① 任一扫描器 `running=false`；② `lastRunAt` 距当前时刻超过 3 个扫描周期（3s，周期 1s 的 3 倍容差，NFR-2 的 ≤5s 预算内取整）；③ 存在 `expired` 但 `released_at` 仍为空的锁。命中任一即 degraded，全部正常才是 ok。
+- `/health` 的 degraded 判据只来自三个可观测信号：① 任一扫描器 `running=false`；② `lastRunAt` 距当前时刻超过 4 个扫描周期（`4 × lockSweepIntervalMs`，容下一轮最长 2.5s 加拍间 1s，NFR-2 的 ≤5s 预算内）；③ 存在 `expires_at ≤ now - 2 × lockSweepIntervalMs` 且 `released_at` 仍为空的锁（2 个周期容差，避免每把锁正常到期都把探针打成 503）。命中任一即 degraded，全部正常才是 ok。
 - 新错误码 `OPERATOR_UNAUTHORIZED`（403）同步进 `web/src/api.ts` 的 `API_ERROR_CODES`（`tests/error-code-contract.test.ts` 双向守）。
 
 **Never:**
@@ -42,13 +42,13 @@ context:
 - 不做登录 / 会话 / 角色矩阵：单运营账号 = 一个静态令牌（3.2 的既定口径），不做 bcrypt、不做 session。
 - 不做 URL 深链、不引入路由库：若有运营 UI（决策 4），仍是同页 section，不占路由。
 - `/health` 不做认证、不限流之外的花活：它是探针，加了令牌反而让部署探活失效。
-- 不在 `/health` 或列表里泄漏观众身份之外的敏感信息之外，再**禁止**把 `holder_id` 出现在 `/health`；列表响应里的 `holder_id` 仅运营可见。
+- `/health` 响应中不得出现 `holder_id`、座位号等明细；`/api/ops/locks` 可含 `holderId`（仅运营可见）。
 
 ## I/O & Edge-Case Matrix
 
 | Scenario | Trigger / State | Expected | Error Handling |
 |---|---|---|---|
-| 运营带正确令牌查持锁列表 | `GET /api/ops/locks` + `X-Operator-Token` | 200：`{ total, locks: [{ id, showId, seatId, holderId, createdAt, expiresAt, remainingSeconds, expired }] }`，按 `expiresAt` 升序 | — |
+| 运营带正确令牌查持锁列表 | `GET /api/ops/locks` + `X-Operator-Token` | 200：`{ total, locks: [{ id, showId, seatId, holderId, expiresAt, remainingSeconds, expired }] }`，按 `expiresAt` 升序 | — |
 | 无令牌访问列表 | 缺 `X-Operator-Token` | 403 `OPERATOR_UNAUTHORIZED` | 措辞不区分缺失与错误 |
 | 令牌错误 | 值不匹配 | 403 同上 | 同上 |
 | 正常持锁 | `expires_at > now` | `expired=false`，`remainingSeconds > 0` | — |
@@ -56,8 +56,8 @@ context:
 | 系统无任何持锁 | 空表 | 200 `{ total: 0, locks: [] }` | 不是 404 |
 | `/health` 一切正常 | 两扫描器 running、lastRunAt 新鲜、无过期未回收锁 | 200 `{ status: 'ok', lockSweeper, orderSweeper, staleExpiredLocks: 0 }` | — |
 | 扫描器停摆（kill 定时器） | `running=false` | 503，`status: 'degraded'`，对应 sweeper 的 `running:false` 可见 | body 仍带全部统计（探针要能看到差在哪） |
-| 扫描器卡住不跑（轮在但不出活） | `lastRunAt` 距今 > 3s | 503 degraded | 同上 |
-| 到期不回收（回收逻辑静默失效） | `staleExpiredLocks > 0` | 503 degraded | 这是最核心的一条：行为坏了但进程活着 |
+| 扫描器卡住不跑（轮在但不出活） | `lastRunAt` 距今 > `4 × lockSweepIntervalMs` | 503 degraded | 同上 |
+| 到期不回收（回收逻辑静默失效） | 存在 `expires_at ≤ now - 2 × lockSweepIntervalMs` 且未释放的锁 | 503 degraded | 这是最核心的一条：行为坏了但进程活着 |
 | 两个 sweeper 一好一坏 | 混合 | 503 degraded，body 能分辨哪一个是坏的 | 不聚合掩盖 |
 
 </frozen-after-approval>
@@ -147,8 +147,8 @@ context:
 
 ## Design Notes（实现层裁定，可评审修改）
 
-1. **时钟一律取进程时间。** `remainingSeconds` / `expired` / stale 计数全部用 `new Date()` 算，**禁止** SQL `now()`：`lock.expires_at` 是 `TIMESTAMP(3)` 无时区，SQL `now()` 是 timestamptz，比较会差 8 小时（`deferred-work.md` 已登记，1.3 全程用应用进程时间）。此条与冻结块 `Always` 第 4 条「数据库会话时钟」的字面冲突，按 `## Spec Change Log` 建议 4 处理。
-2. **stale 的定义与扫描器同谓词**：`released_at IS NULL AND expires_at <= now`。用 `count`，不取行；命中 `lock_expires_at_active_idx`。**容差问题见 Change Log 建议 2**（现状实现按建议的推荐读法：只在 `staleExpiredLocks > 0` 且人方确认的容差之外才降级；未确认前按冻结字面 `> 0` 实现并留 TODO 注释指向建议 2）。
+1. **时钟一律取进程时间。** `remainingSeconds` / `expired` / stale 计数全部用 `new Date()` 算，**禁止** SQL `now()`：`lock.expires_at` 是 `TIMESTAMP(3)` 无时区，SQL `now()` 是 timestamptz，比较会差 8 小时（`deferred-work.md` 已登记，1.3 全程用应用进程时间）。冻结块 `Always` 第 4 条已按 Change Log 建议 4 改为「应用进程当前时间」。
+2. **stale 的定义**：`released_at IS NULL AND expires_at <= now - 2 × lockSweepIntervalMs`（与扫描器同谓词 + 2 周期容差，见 `Always` 第 6 条③）。用 `count`，不取行；区间过滤命中 `lock_expires_at_active_idx`。
 3. **令牌比对用普通全等**（`header === config.operatorToken`），不做常量时间比较——单影院内网演示口径；缺头与错值走同一个 `operatorUnauthorized()`，响应体与文案逐字节一致。
 4. **`/health` 的 body 形状**：`{ status, lockSweeper: { running, lastRunAt, rounds, skippedTicks, lastRunDurationMs, maxConcurrentRounds }, orderSweeper: {...}, staleExpiredLocks }`，时间下发 ISO 串。**新鲜度判据的边界**：`lastRunAt === null` 时**不**单独判 degraded（那会变成第四个信号，冻结块只认三个）；冷启动时 `running=false` 已经命中信号①，首轮未完成时 `running=true && lastRunAt===null` 按「尚未超期」处理。
 5. **判据收在一个纯函数**：`evaluateHealth({ lockSweeper, orderSweeper, staleExpiredLocks, now, staleToleranceMs })` 返回 `{ status, reasons: string[] }`；`health.routes.ts` 里 `const now = new Date()` **只取一次**，同一个 `now` 透给 `countStaleExpiredLocks` 与 `evaluateHealth`（两次取时会让毫秒级边界自相矛盾）。`reasons` 只进日志不进 body（body 保持冻结矩阵的形状）。
@@ -180,43 +180,38 @@ context:
 11. `.env.example`（加 `OPERATOR_TOKEN=` 空行 + 生成命令注释）、`README.md`（启动步骤插一步生成令牌、接口段补 `/health` 语义与 `GET /api/ops/locks` 的 curl、测试树计数同步）。
 
 **Acceptance（Given/When/Then）**
-- **AC1** Given 库里 3 把未释放锁（2 把未过期、1 把已过期），When 带正确 `X-Operator-Token` 请求 `GET /api/ops/locks`，Then 200、`total=3`、按 `expiresAt` 升序、过期那把 `expired=true` 且 `remainingSeconds<=0`、未过期两把 `expired=false` 且 `remainingSeconds>0`（含一条「剩 500ms」边界用例）、响应带 `Cache-Control: no-store`、字段集与矩阵行 1 一致（`createdAt` 一项按 Change Log 建议 1 待确认）。
+- **AC1** Given 库里 3 把未释放锁（2 把未过期、1 把已过期），When 带正确 `X-Operator-Token` 请求 `GET /api/ops/locks`，Then 200、`total=3`、按 `expiresAt` 升序、过期那把 `expired=true` 且 `remainingSeconds<=0`、未过期两把 `expired=false` 且 `remainingSeconds>0`（含一条「剩 500ms」边界用例）、响应带 `Cache-Control: no-store`、字段集与矩阵行 1 完全一致（`id / showId / seatId / holderId / expiresAt / remainingSeconds / expired`，无 `createdAt`）。
 - **AC2** Given 无令牌或令牌错误，When 请求 `GET /api/ops/locks`，Then 两者都 403 `OPERATOR_UNAUTHORIZED` 且 body 逐字节相同。
 - **AC3** Given 库中无任何未释放锁，When 带正确令牌请求列表，Then 200 `{ total: 0, locks: [] }`（不是 404）。
 - **AC4** Given 假 stats（两 `running=true`、`lastRunAt` 新鲜）且 `staleExpiredLocks=0`，When 匿名请求 `/health`，Then 200 `status=ok`，body 含两组统计且无 `holderId` / `seatId` 任何明细；另有一条 `running=true && lastRunAt===null`（首轮未完成）判 ok 的用例。
-- **AC5** Given 三种失效任一（`running=false` ／ `lastRunAt` 距今超过阈值 ／ `staleExpiredLocks>0`），When 请求 `/health`，Then 503 `status=degraded`，body 仍带全部统计且能分辨哪一个 sweeper 坏了；一好一坏时不聚合掩盖；阈值取 `3 × config.lockSweepIntervalMs` 而非字面 3000（**边界见 Change Log 建议 3**）。
+- **AC5** Given 三种失效任一（`running=false` ／ `lastRunAt` 距今超过 `4 × lockSweepIntervalMs` ／ 存在过期超过 `2 × lockSweepIntervalMs` 仍未回收的锁），When 请求 `/health`，Then 503 `status=degraded`，body 仍带全部统计且能分辨哪一个 sweeper 坏了；一好一坏时不聚合掩盖；另有一条「锁刚到期、未超过 2 个周期」判 **ok** 的反向用例（证明容差生效）。
 - **AC6** Given `resolveOperatorToken` 收到 `undefined` 或空串，When 调用，Then 抛错且文案含 `OPERATOR_TOKEN` 与可执行的配置指引；并以 `vi.stubEnv` + `vi.resetModules` 复核「导入 `config` 即抛」（不会退化成静默全 403）。
 - **AC7** Given 实现落地，When 跑 `tests/module-boundary.test.ts`，Then 三条新契约生效：`src/seat/` 与 `src/order/` 不 import `src/ops/`（`from` 与 `import(` 两条正则都写）；`src/ops/` 不 import `src/shared/db`（不得直接碰表）；`src/ops/` 不 import seat / order 的实现模块（只允许 `import type`）。
 - **AC8** Given 全量套件，When `npm test` 与 `npm run typecheck`，Then 双双干净，且 `/health` 的判据用例不依赖真定时器（不启停 sweeper）。
 
 ## Spec Change Log
 
-> 冻结块内发现 5 处「描述与事实不符 / 应换一种做法」。按 `AGENTS.md`「规格冻结块的处理顺序」与 D-057：此处只给**建议文本 + 待确认**，冻结块原文一字未动。人方确认后由人方改，或人方授权后由实现侧改。
+> 评审（Adversarial / Edge-Case / Structure 三透镜）在冻结块内发现 5 处「描述与事实不符 / 应换一种做法」。按 `AGENTS.md`「规格冻结块的处理顺序」与 D-057，先在此给**建议文本 + 待确认**、原文不动；**2026-12-12 人方明示授权按建议 1–5 改**，冻结块已同步，逐条记录如下（留痕即本节的处置证据）。
 
-**建议 1（矩阵行 1 的 `createdAt`）— 待确认**
+**建议 1（矩阵行 1 的 `createdAt`）— 已批准并落地**
 矩阵行 1 要求每把锁返回 `createdAt`，但 `lock` 表**没有** `created_at` 列（`prisma/schema.prisma:63-76` 只有 `id / seat_id / show_id / holder_id / expires_at / released_at`），而 `Never` 第一条禁止新增迁移。
-建议把该行的字段集改为：`{ id, showId, seatId, holderId, expiresAt, remainingSeconds, expired }`（去掉 `createdAt`）。若 3.2 的处置界面确实需要「持有时长」，那是新增列 + 新迁移，属 3.2 的范围。
-现状（未确认前）：实现按去 `createdAt` 的字段集做，AC1 以之为准。
+处置：矩阵行 1 的字段集改为 `{ id, showId, seatId, holderId, expiresAt, remainingSeconds, expired }`。若 3.2 的处置界面确实需要「持有时长」，那是新增列 + 新迁移，属 3.2 的范围。
 
-**建议 2（判据③「存在过期未回收的锁」无容差）— 待确认**
-扫描周期 1s，**每一把锁正常到期后都会在表里存活 ≤1s**（矩阵行 5 自己写了这句）。因此「`released_at IS NULL AND expires_at <= now` 的锁数 > 0」在健康系统上也会周期性成立，`/health` 会跟着每把锁到期抖动到 503。
-建议把判据③改为：**「存在 `expires_at <= now - 2 × lockSweepIntervalMs` 且 `released_at IS NULL` 的锁」**（2 个周期容差，仍在 NFR-2 的 ≤5s 预算内），矩阵行 10 同步改为「到期后超过 2 个扫描周期仍未回收」。
-现状（未确认前）：按冻结字面 `staleExpiredLocks > 0` 实现，`evaluateHealth` 的 `staleToleranceMs` 参数留 0 并加 TODO 指向本建议。
+**建议 2（判据③无容差）— 已批准并落地**
+扫描周期 1s，**每一把锁正常到期后都会在表里存活 ≤1s**（矩阵行 5 自己写了这句）。「`released_at IS NULL AND expires_at <= now` 的锁数 > 0」因此会在**健康**系统上周期性成立，`/health` 跟着每把锁到期抖动到 503。
+处置：判据③改为「存在 `expires_at ≤ now - 2 × lockSweepIntervalMs` 且 `released_at IS NULL` 的锁」，矩阵行 10 同步改；AC5 增加「刚到期、未超 2 周期 → ok」的反向用例。
 
-**建议 3（新鲜度阈值 3s 偏紧）— 待确认**
-`lastRunAt` 是**轮末**时间戳（`lock-sweeper.ts` 在 `finally` 里赋 `new Date()`），下一拍在 ≤1s 后；而一轮在慢库/大批量下最长可达约 2.5s，最坏间隔 ≈3.5s > 3s。阈值取 3s 会把「忙」误判成「死」。
-建议改为 `4 × lockSweepIntervalMs`（4s），或明确「`lastRunAt` 改用轮开始时刻」。矩阵行 9 的「> 3s」同步改。
-现状（未确认前）：按 `3 × config.lockSweepIntervalMs` 实现（至少不落字面魔数），并在 `evaluateHealth` 注释里标注本建议。
+**建议 3（新鲜度阈值 3s 偏紧）— 已批准并落地**
+`lastRunAt` 是**轮末**时间戳（`lock-sweeper.ts` 在 `finally` 里赋 `new Date()`），下一拍在 ≤1s 后；一轮在慢库 / 大批量下最长约 2.5s，最坏间隔 ≈3.5s > 3s，阈值取 3s 会把「忙」误判成「死」。
+处置：阈值改为 `4 × lockSweepIntervalMs`，矩阵行 9 同步改。
 
-**建议 4（`Always` 第 4 条的「数据库会话时钟」）— 待确认**
-原文「剩余秒数由服务端按 `expires_at` 与数据库会话时钟算出」。全仓时间列是 `TIMESTAMP(3)` 无时区，SQL `now()` 返回 timestamptz，混用会差 8 小时（`deferred-work.md` 已登记的坑，1.3 因此全程用应用进程时间）。
-建议把「与数据库会话时钟」改为「与应用进程当前时间」。
-现状（未确认前）：按 Design Note 1 用进程时间。
+**建议 4（`Always` 第 4 条的「数据库会话时钟」）— 已批准并落地**
+全仓时间列是 `TIMESTAMP(3)` 无时区，SQL `now()` 返回 timestamptz，混用会差 8 小时（`deferred-work.md` 已登记的坑，1.3 因此全程用应用进程时间）。
+处置：改为「与应用进程当前时间算出后下发」。
 
-**建议 5（`Never` 第三条的措辞，低优先）— 待确认**
-「不在 `/health` 或列表里泄漏观众身份之外的敏感信息之外，再**禁止**把 `holder_id` 出现在 `/health`」是双重否定，读者无法判断列表里的 `holderId` 是否受限。
-建议改为：「`/health` 响应中不得出现 `holder_id`、座位号等明细；`/api/ops/locks` 可含 `holderId`（仅运营可见）。」
-现状（未确认前）：列表保留 `holderId`、`/health` 不含任何明细（与 `Always` 第 3 条一致）。
+**建议 5（`Never` 第三条的措辞，低优先）— 已批准并落地**
+原句是双重否定，读者无法判断列表里的 `holderId` 是否受限。
+处置：改为「`/health` 响应中不得出现 `holder_id`、座位号等明细；`/api/ops/locks` 可含 `holderId`（仅运营可见）」。
 
 ---
 
