@@ -7,6 +7,7 @@ export const ErrorCodes = {
   SHOW_NOT_FOUND: 'SHOW_NOT_FOUND',
   SEAT_NOT_FOUND: 'SEAT_NOT_FOUND',
   SEAT_NOT_AVAILABLE: 'SEAT_NOT_AVAILABLE',
+  NOT_LOCK_HOLDER: 'NOT_LOCK_HOLDER',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -20,13 +21,13 @@ export interface ErrorBody {
   };
 }
 
-/** 业务错误的唯一载体：code 是稳定契约，message 面向人。 */
+/** 业务错误的唯一载体：code 是稳定契约，message 面向人；cause 保留被包装的原始异常（不发给客户端）。 */
 export class AppError extends Error {
   readonly code: ErrorCode;
   readonly status: number;
 
-  constructor(code: ErrorCode, status: number, message: string) {
-    super(message);
+  constructor(code: ErrorCode, status: number, message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
     this.name = 'AppError';
     this.code = code;
     this.status = status;
@@ -59,6 +60,41 @@ export function seatNotAvailable(failedStatus: 'available' | 'locked' | 'sold'):
   const reason =
     failedStatus === 'sold' ? '该座位已售出，请选择其他座位' : '该座位已被他人锁定，请选择其他座位';
   return new AppError(ErrorCodes.SEAT_NOT_AVAILABLE, 409, reason);
+}
+
+/**
+ * 取消锁：该座位的有效锁挂在别人名下（403）。
+ * 文案不回显 holderId —— 「谁锁的」不还给调用方，只告诉他自己没有这个权限。
+ */
+export function notLockHolder(seatId: number): AppError {
+  return new AppError(ErrorCodes.NOT_LOCK_HOLDER, 403, `座位 ${seatId} 不是由你锁定的，无法取消`);
+}
+
+/**
+ * 取消锁：没有「本人名下的有效锁」可取消（409）。
+ * 与 `seatNotAvailable` 分开：一个动作是「锁」（409 表示抢不到），另一个是「取消」（409 表示没得取消），
+ * 文案要让观众立刻知道现在该做什么。三档文案对应补读到的座位状态，可直接从 `seat.status` 传入。
+ */
+export function seatNotCancellable(failedStatus: 'available' | 'locked' | 'sold'): AppError {
+  const reason = {
+    available: '该座位当前未被锁定，无需取消',
+    locked: '该座位没有可取消的有效持锁记录',
+    sold: '该座位已售出，无法取消锁定',
+  }[failedStatus];
+  return new AppError(ErrorCodes.SEAT_NOT_AVAILABLE, 409, reason);
+}
+
+/**
+ * 事务级并发冲突（Prisma P2034 / P2028 / P2024、PostgreSQL 40P01 死锁）：可重试，不是服务端故障。
+ * 映射为 409 而不是让它以 500 暴露 —— 观众重试一次即可。原始错误挂在 cause 上，便于线上追查。
+ */
+export function concurrentConflict(cause?: unknown): AppError {
+  return new AppError(
+    ErrorCodes.SEAT_NOT_AVAILABLE,
+    409,
+    '操作与并发请求冲突，请稍后重试',
+    cause,
+  );
 }
 
 export function internalError(): AppError {
