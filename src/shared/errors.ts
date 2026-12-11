@@ -73,18 +73,23 @@ export function notLockHolder(seatId: number): AppError {
 /**
  * 取消锁：没有「本人名下的有效锁」可取消（409）。
  * 与 `seatNotAvailable` 分开：一个动作是「锁」（409 表示抢不到），另一个是「取消」（409 表示没得取消），
- * 文案要让观众立刻知道现在该做什么。`inconsistent` 是账本与座位状态分叉时的兜底。
+ * 文案要让观众立刻知道现在该做什么。三档文案对应补读到的座位状态，可直接从 `seat.status` 传入。
  */
-export function seatNotCancellable(
-  failedStatus: 'available' | 'locked' | 'sold' | 'inconsistent',
-): AppError {
+export function seatNotCancellable(failedStatus: 'available' | 'locked' | 'sold'): AppError {
   const reason = {
     available: '该座位当前未被锁定，无需取消',
     locked: '该座位没有可取消的有效持锁记录',
     sold: '该座位已售出，无法取消锁定',
-    inconsistent: '该座位的状态与持锁记录不一致，无法取消',
   }[failedStatus];
   return new AppError(ErrorCodes.SEAT_NOT_AVAILABLE, 409, reason);
+}
+
+/**
+ * 事务级并发冲突（Prisma P2034 / PostgreSQL 40P01 死锁）：可重试，不是服务端故障。
+ * 映射为 409 而不是让它以 500 暴露 —— 观众重试一次即可。
+ */
+export function concurrentConflict(): AppError {
+  return new AppError(ErrorCodes.SEAT_NOT_AVAILABLE, 409, '操作与并发请求冲突，请稍后重试');
 }
 
 export function internalError(): AppError {

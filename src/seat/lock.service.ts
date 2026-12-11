@@ -1,7 +1,13 @@
 import { Prisma } from '../generated/prisma/client';
 import { config } from '../shared/config';
 import { prisma } from '../shared/db';
-import { notLockHolder, seatNotAvailable, seatNotCancellable, seatNotFound } from '../shared/errors';
+import {
+  concurrentConflict,
+  notLockHolder,
+  seatNotAvailable,
+  seatNotCancellable,
+  seatNotFound,
+} from '../shared/errors';
 import { transitionSeat } from './seat-state';
 
 /** 201 的响应体形状：只说「这把锁」，座位图 DTO 不加字段（见 spec 的 Never）。 */
@@ -83,59 +89,85 @@ export interface CancelLockView {
  * 取消自己的持锁：座位立即回到 available，别人下一毫秒就能锁（新需求）。
  *
  * 判定口径与锁座一致 —— 仍然只由数据库说话，进程内没有任何互斥：
- * 1. 成功判据是「`UPDATE lock SET released_at = now() WHERE seat_id=? AND show_id=? AND holder_id=?
- *    AND released_at IS NULL` 影响行数 == 1」。别人持锁时影响 0 行、且**没有任何写入**，
+ * 1. **成功判定只看一条 SQL**：`UPDATE lock SET released_at = now() WHERE seat_id=? AND show_id=?
+ *    AND holder_id=? AND released_at IS NULL` 影响行数 >= 1。别人持锁时影响 0 行、且**没有任何写入**，
  *    所以 403 不可能留下副作用；同一 holder 并发两次取消，也只有一条会赢（另一条 0 行 → 409）。
- * 2. 赢下账本之后才走状态机 `locked → available`（`transitionSeat`）；它返回 false（座位已不在
- *    locked，如账本与状态分叉）就整事务回滚，不留「锁已释放、座位仍锁死」或反向的半态。
- * 3. 只有 0 行之后才补读 seat / lock，且补读只用于拼 404 / 403 / 409 文案，不参与判定。
+ * 2. 赢下账本之后才走状态机 `locked → available`（`transitionSeat`）；它返回 false 时整事务回滚，
+ *    不留「锁已释放、座位仍锁死」或反向的半态。
+ * 3. 判定之外的补读（seat / lock）只决定**失败原因的归属**：该报 404、403 还是 409，以及 409 的哪句文案。
+ *    它不参与成功与否的判定，也不保证「补读到的原因」与判定那一刻完全同一（并发下座位可能刚好被别人
+ *    锁走或刚被回收）；因此这里刻意不提高隔离级别，读到已经变化的原因是允许的，只是文案可能偏旧。
  *
  * 座位不存在或属于别的场次一律 404（不泄漏别的场次里这把座位锁在谁手上）。
  * 不对 `expires_at` 设门槛：已到期但扫描器尚未回收的锁仍是「本人名下的锁」，
  * 允许观众主动放开比让他干等更符合需求；置 released_at 只是账本记账，不影响 ADR-2 的有效性口径。
+ *
+ * 加锁顺序是 lock → seat，与 `lockSeat` 的 seat → lock 相反。不为此调换顺序：先改座位状态就得在
+ * 「是不是本人」还没判出来时白写一次 seat，而这个写是必须回滚的。两个方向的重叠窗口只出现在同一座位
+ * 的并发取消/锁座上，且 lockSeat 的跃迁要求 `status='available'` —— 只要座位还是 locked，它就拿不到
+ * 新锁。真的撞上死锁（P2034 / 40P01）时按可重试冲突映射为 409，而不是让它以 500 暴露。
  */
 export async function cancelLock(
   showId: number,
   seatId: number,
   holderId: string,
 ): Promise<CancelLockView> {
-  return prisma.$transaction(
-    async (tx) => {
-      const releasedAt = new Date();
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        const releasedAt = new Date();
 
-      const released = await tx.lock.updateMany({
-        where: { seatId, showId, holderId, releasedAt: null },
-        data: { releasedAt },
-      });
+        // 成功判据：>= 1 行被释放。用 >= 而不是 == 1，账本万一有两条本人的有效锁（偏唯一索引不该允许，
+        // 但数据被外部改过时不至于把「明明释放了」报成「没有可取消的锁」）。
+        const released = await tx.lock.updateMany({
+          where: { seatId, showId, holderId, releasedAt: null },
+          data: { releasedAt },
+        });
 
-      if (released.count === 1) {
-        const freed = await transitionSeat(tx, { seatId, showId, from: 'locked', to: 'available' });
-        if (!freed) throw seatNotCancellable('inconsistent');
-        return { seat: { id: seatId, status: 'available' } };
-      }
+        if (released.count >= 1) {
+          const freed = await transitionSeat(tx, { seatId, showId, from: 'locked', to: 'available' });
+          if (freed) return { seat: { id: seatId, status: 'available' } };
+          // 跃迁不成立（座位已不在 locked）：落到下面统一补读，只为把失败原因说准；事务必然回滚。
+        }
 
-      const seat = await tx.seat.findFirst({
-        where: { id: seatId },
-        select: { showId: true, status: true },
-      });
+        const seat = await tx.seat.findFirst({
+          where: { id: seatId },
+          select: { showId: true, status: true },
+        });
 
-      if (seat === null || seat.showId !== showId) throw seatNotFound(seatId, showId);
+        if (seat === null || seat.showId !== showId) throw seatNotFound(seatId, showId);
 
-      const activeLock = await tx.lock.findFirst({
-        where: { seatId, showId, releasedAt: null },
-        select: { holderId: true },
-      });
+        // 先按座位状态定「没得取消」的文案（已售 / 已放开），再谈归属 ——
+        // 否则一个已售座位会对外报成「状态不一致」这种对观众无意义的说法。
+        if (seat.status !== 'locked') throw seatNotCancellable(seat.status);
 
-      // 本人那条锁在上面的条件更新里没命中，说明这条有效锁不归自己（否则影响行数会是 1）。
-      if (activeLock !== null && activeLock.holderId !== holderId) throw notLockHolder(seatId);
+        const activeLock = await tx.lock.findFirst({
+          where: { seatId, showId, releasedAt: null },
+          select: { holderId: true },
+        });
 
-      throw seatNotCancellable(seat.status);
-    },
-    {
-      // 与锁座同一组参数（见 lockSeat）：取消同样必须在 web 端 10s 请求超时之内给出确定答案。
-      maxWait: 3_000,
-      timeout: 5_000,
-      isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
-    },
-  );
+        // 本人那条锁在上面没命中，说明这条有效锁不归自己（否则影响行数会 >= 1）。
+        if (activeLock !== null && activeLock.holderId !== holderId) throw notLockHolder(seatId);
+
+        throw seatNotCancellable('locked');
+      },
+      {
+        // 与锁座同一组参数（见 lockSeat）：取消同样必须在 web 端 10s 请求超时之内给出确定答案。
+        maxWait: 3_000,
+        timeout: 5_000,
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      },
+    );
+  } catch (error) {
+    // 死锁 / 写冲突是并发下可重试的 409，不是 500。
+    if (isRetryableConflict(error)) throw concurrentConflict();
+    throw error;
+  }
+}
+
+/** Prisma P2034（写冲突/事务重试）与 PostgreSQL 40P01（deadlock_detected）。 */
+function isRetryableConflict(error: unknown): boolean {
+  if (error instanceof Prisma.PrismaClientKnownRequestError) return error.code === 'P2034';
+  const message = error instanceof Error ? error.message : '';
+  return message.includes('40P01') || message.includes('deadlock detected');
 }

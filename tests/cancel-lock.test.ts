@@ -1,6 +1,7 @@
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
+import { Prisma } from '../src/generated/prisma/client';
 import { prisma } from '../src/shared/db';
 
 /**
@@ -271,7 +272,120 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
     expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_FOUND' } });
   });
 
-  it('账本与状态分叉（座位 available 却挂着自己的有效锁）返回 409，整事务回滚不留半态', async () => {
+  it('参数校验优先于「座位不存在」：非法 id + 不存在的座位仍返回 400', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    // showId 非法 + seatId 指向一个不存在的座位：400 必须先行，不能因为查不到而变成 404。
+    const badShow = await request(app)
+      .delete('/api/shows/abc/seats/2147483647/lock')
+      .set('X-Client-Id', CLIENT_A);
+
+    expect(badShow.status).toBe(400);
+    expect(badShow.body).toMatchObject({ error: { code: 'INVALID_ARGUMENT' } });
+
+    // showId 合法、seatId 非法（非整数字面量）+ 该座位不存在：同样是 400。
+    const badSeat = await request(app)
+      .delete(`/api/shows/${id}/seats/2147483647x/lock`)
+      .set('X-Client-Id', CLIENT_A);
+
+    expect(badSeat.status).toBe(400);
+    expect(badSeat.body).toMatchObject({ error: { code: 'INVALID_ARGUMENT' } });
+  });
+
+  it('showId 越界（2147483648）返回 400 且不触达 DB', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+
+    const spy = vi.spyOn(prisma, '$transaction').mockImplementation((() => {
+      throw new Error('DB 不应被触达');
+    }) as never);
+
+    try {
+      const response = await deleteLock(2_147_483_648, seatId, CLIENT_A);
+
+      expect(response.status).toBe(400);
+      expect(response.body).toMatchObject({ error: { code: 'INVALID_ARGUMENT' } });
+      expect(response.body.error.message).toMatch(/超出有效范围/);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('取消与锁座并发交错：A 的锁必被放开，座位终态与 B 的成败一致', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
+
+    // A 取消与 B 抢锁同时打进来：B 要么在 A 放开之前撞 409，要么在放开之后拿到 201。
+    const [cancelled, locked] = await Promise.all([
+      deleteLock(id, seatId, CLIENT_A),
+      postLock(id, seatId, CLIENT_B),
+    ]);
+
+    // A 手里的锁始终有效（座位一直是 locked），所以取消一定成功。
+    expect(cancelled.status).toBe(200);
+    expect([201, 409]).toContain(locked.status);
+
+    const active = await activeLockOf(seatId);
+    if (locked.status === 201) {
+      // B 赢了：座位锁在 B 手上，且只有这一条有效锁。
+      expect(active).toHaveLength(1);
+      expect(active[0]?.holderId).toBe(CLIENT_B);
+      expect(active[0]?.id).toBe((locked.body as { lock: { id: number } }).lock.id);
+      expect(await statusOf(seatId)).toBe('locked');
+    } else {
+      // B 撞了 409：座位已放开且无人持锁，B 可以立刻重试。
+      expect(active).toHaveLength(0);
+      expect(await statusOf(seatId)).toBe('available');
+      expect((await postLock(id, seatId, CLIENT_B)).status).toBe(201);
+    }
+
+    // 任何分支下都不允许出现「座位 locked 却无有效锁」或「座位 available 却挂着有效锁」。
+    const finalActive = await activeLockOf(seatId);
+    expect(finalActive.length).toBe((await statusOf(seatId)) === 'locked' ? 1 : 0);
+  });
+
+  it('死锁 / 写冲突映射为可重试的 409，而不是以 500 暴露', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
+
+    // 真造死锁要靠两条事务反向抢行锁，慢且不稳；这里只验证「驱动层抛出的这两类错误码」
+    // 会被映射成 409（判定逻辑本身由上面那些真库用例覆盖）。
+    const conflicts: unknown[] = [
+      new Prisma.PrismaClientKnownRequestError('write conflict', {
+        code: 'P2034',
+        clientVersion: 'test',
+      }),
+      new Error('deadlock detected (40P01)'),
+    ];
+
+    for (const conflict of conflicts) {
+      const spy = vi.spyOn(prisma, '$transaction').mockRejectedValueOnce(conflict as never);
+      try {
+        const response = await deleteLock(id, seatId, CLIENT_A);
+
+        expect(response.status).toBe(409);
+        expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
+        expect(response.body.error.message).toMatch(/重试/);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    // 冲突后锁仍在（事务回滚），观众重试即可。
+    expect((await activeLockOf(seatId))[0]?.holderId).toBe(CLIENT_A);
+  });
+
+  it('账本与状态分叉（座位 available 却挂着自己的有效锁）返回 409「未被锁定」，整事务回滚不留半态', async () => {
     const id = showId;
     if (id === null) throw new Error('测试夹具未就绪');
 
@@ -289,7 +403,8 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
 
     expect(response.status).toBe(409);
     expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
-    expect(response.body.error.message).toMatch(/不一致/);
+    // 文案按座位状态说（座位本来就没锁住），而不是抛「状态不一致」给观众看。
+    expect(response.body.error.message).toMatch(/未被锁定/);
 
     // 条件更新命中了锁记录，但 locked→available 跃迁不成立 → 事务整体回滚：
     // 不能既把 released_at 置上、又把座位状态改错。
@@ -297,6 +412,77 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
     expect(locks).toHaveLength(1);
     expect(locks[0]?.releasedAt).toBeNull();
     expect(await statusOf(seatId)).toBe('available');
+  });
+
+  it('座位已售却挂着本人的有效锁时返回 409「已售出」，且锁不被释放', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id, 'sold');
+    await prisma.lock.create({
+      data: {
+        seatId,
+        showId: id,
+        holderId: CLIENT_A,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+
+    const response = await deleteLock(id, seatId, CLIENT_A);
+
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
+    expect(response.body.error.message).toMatch(/已售出/);
+    expect(response.body.error.message).not.toMatch(/不一致/);
+
+    const locks = await activeLockOf(seatId);
+    expect(locks).toHaveLength(1);
+    expect(await statusOf(seatId)).toBe('sold');
+  });
+
+  it('本人已到期但尚未回收的锁仍可取消：200，座位立即回到 available', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_A)).status).toBe(201);
+
+    // 模拟「TTL 已过、1.3 的扫描器还没跑」：座位仍是 locked，锁记录仍是有效锁但 expires_at 已过期。
+    await prisma.lock.updateMany({
+      where: { seatId, releasedAt: null },
+      data: { expiresAt: new Date(Date.now() - 1_000) },
+    });
+
+    const response = await deleteLock(id, seatId, CLIENT_A);
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ seat: { id: seatId, status: 'available' } });
+    expect(await statusOf(seatId)).toBe('available');
+    expect(await activeLockOf(seatId)).toHaveLength(0);
+
+    // 放开之后别人立刻能锁。
+    expect((await postLock(id, seatId, CLIENT_B)).status).toBe(201);
+  });
+
+  it('别人已到期但尚未回收的锁仍然解不开：403 NOT_LOCK_HOLDER', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id);
+    expect((await postLock(id, seatId, CLIENT_B)).status).toBe(201);
+    await prisma.lock.updateMany({
+      where: { seatId, releasedAt: null },
+      data: { expiresAt: new Date(Date.now() - 1_000) },
+    });
+
+    const response = await deleteLock(id, seatId, CLIENT_A);
+
+    expect(response.status).toBe(403);
+    expect(response.body).toMatchObject({ error: { code: 'NOT_LOCK_HOLDER' } });
+
+    // 过期不改变归属：锁仍在、座位仍 locked，等扫描器或本人放开。
+    expect((await activeLockOf(seatId))[0]?.holderId).toBe(CLIENT_B);
+    expect(await statusOf(seatId)).toBe('locked');
   });
 
   it('取消不误伤邻座的锁', async () => {
@@ -428,7 +614,7 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
     expect(await statusOf(seatId)).toBe('available');
   });
 
-  it('A 取消后 B 立刻能锁，C 再解 A... 即 B 的锁被他人取消返回 403（归属随锁转移）', async () => {
+  it('A 取消后 B 立刻能锁；旧 holder A 再解 B 的锁返回 403（归属随锁转移）', async () => {
     const id = showId;
     if (id === null) throw new Error('测试夹具未就绪');
 
