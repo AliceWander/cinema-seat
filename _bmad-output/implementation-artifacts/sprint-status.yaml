@@ -60,7 +60,7 @@ development_status:
   epic-2-retrospective: optional
 
   epic-3: in-progress
-  3-1-lock-monitoring: in-progress   # 2026-12-12 人方批准 spec（四决策 A/A/A/A）+ 评审 5 处已同步；实现已落地（src/ops/ + GET /api/ops/locks + 聚合 /health + tests/ops-locks·health，20 文件 / 317 项全绿、typecheck 干净），待评审轮
+  3-1-lock-monitoring: review      # 实现完成 + 三层评审 24 条已裁定（12 patch 落地 / 3 defer），20 文件 322 项全绿，待人方真机验收
   3-2-force-release-void: backlog
   3-3-reconciliation-alert: backlog
   epic-3-retrospective: optional
