@@ -31,14 +31,25 @@ const SWEEP_BATCH_LIMIT = 100;
 /**
  * 单条回收的事务预算。到期回收是后台任务：一条卡死的行（被长事务占着）不值得拖住整轮，
  * 宁可本拍放弃它、下一拍重试 —— 所以预算压得比锁座（3s/5s）更紧。
- * 注意：一轮的**总**时长由 `budgetMs` 封顶，但一条已经在跑的事务收不了手，
- * 所以最坏轮长 ≈ 总预算 + 这一条的事务预算。
+ *
+ * 取 500ms / 500ms（最坏一条 1s）：这样「轮首一拍 + 最坏一条」≈ 2s，既在 NFR-2 的 5s 回收上限之内，
+ * 也短于 `src/server.ts` 关停时对扫描器的 3s 停等上限 —— 否则 shutdown 会必然放弃等待。
+ * 最坏一条 1s，仍在 1s 预算内被 break 收手：预算到点后不再启动新的一条，剩余留给下一拍。
  */
-const RELEASE_MAX_WAIT_MS = 2_000;
-const RELEASE_TIMEOUT_MS = 2_000;
+const RELEASE_MAX_WAIT_MS = 500;
+const RELEASE_TIMEOUT_MS = 500;
+
+/**
+ * 失败锁的跨轮退避：同一条锁失败后 30s 内不再取。
+ *
+ * 纯调度手段，**不参与正确性**（正确性仍只由账本条件更新与状态机判定）：没有它时，
+ * 一条卡死的锁每轮都排在最前、吃掉整轮预算，后面的到期座位被无限顺延。
+ * 退避时刻用扫描时钟（注入 `now` 时同源），所以测试可以「把时钟拨过 30s」而不真等。
+ */
+const RETRY_BACKOFF_MS = 30_000;
 
 export interface SweepSummary {
-  /** 本轮实际从库里取到并尝试处理的到期锁条数（可能跨多批）。 */
+  /** 本轮真正尝试处理过的条数（跨批累加；因预算没轮到的不算）。 */
   scanned: number;
   /** 座位回 `available` 的条数。 */
   released: number;
@@ -53,11 +64,14 @@ export interface SweepSummary {
 }
 
 export interface SweepOptions {
-  /** 到期判定的「现在」。默认每次取批时重取进程时间；注入固定值则整轮固定。 */
-  now?: Date;
-  /** 单批取多少条（不是单轮上限），默认 `SWEEP_BATCH_LIMIT`；小于 1 会被钳到 1。 */
+  /**
+   * 到期判定的「现在」。可以是固定 `Date`（测试注入），也可以是 `() => Date`（每批求值一次，
+   * 长轮里中途到期的锁不必再等一整轮）。默认每批取进程时间。
+   */
+  now?: Date | (() => Date);
+  /** 单批取多少条（不是单轮上限），默认 `SWEEP_BATCH_LIMIT`；非有限数或小于 1 会被钳到合法值。 */
   limit?: number;
-  /** 本轮总预算（毫秒），默认 `config.lockSweepIntervalMs`。到点不再启动新的回收。 */
+  /** 本轮总预算（毫秒），默认 `config.lockSweepIntervalMs`；非有限数回落到默认值。 */
   budgetMs?: number;
 }
 
@@ -167,13 +181,17 @@ async function loadSeatStatuses(batch: ExpiredLock[]): Promise<Map<number, SeatS
   return new Map(seats.map((seat) => [seat.id, seat.status]));
 }
 
+/** 失败锁的退避表（lockId → 可重试时刻的毫秒值）。进程内状态，只影响调度，不影响正确性。 */
+const retryAfterByLockId = new Map<number, number>();
+
 /**
  * 跑一轮回收：在总预算内反复取批直到排空，返回本轮统计。
  *
  * - `now` 每取一批重取一次：长轮里中途到期的锁不必再等一整轮；注入固定值时它保持固定。
  * - 总预算默认 `config.lockSweepIntervalMs`：到点就不再启动新的回收，把剩余留给下一拍
  *   （`hasMore` 置位）。一条已在跑的事务收不了手，所以最坏轮长 ≈ 预算 + 单条事务预算。
- * - 本轮尝试过的 id 会从后续批次里排除，`skipped` / `failed` 的行不会被反复取到。
+ * - 本轮 `failed` / `skipped` 的 id 会从后续批次里排除（成功回收的行已因账本置位消失）；
+ *   `failed` 的行还会进入跨轮退避（`RETRY_BACKOFF_MS`）。
  *
  * 查询本身抛错时**整轮放弃**（异常向上抛，由 `tick` warn 后等下一拍），
  * 因为「这一轮看到的到期集合」已不可信，继续逐条处理只会制造更难排查的半态。
@@ -181,11 +199,23 @@ async function loadSeatStatuses(batch: ExpiredLock[]): Promise<Map<number, SeatS
  */
 export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<SweepSummary> {
   // 钳到 >= 1：`take: 0` 一条都不取（到期锁永远饿死），负数在 Prisma 里是「从尾部取」，
-  // 会把最早到期的那条挤出批次。
-  const batchSize = Math.max(1, Math.trunc(options.limit ?? SWEEP_BATCH_LIMIT));
-  const budgetMs = Math.max(0, options.budgetMs ?? config.lockSweepIntervalMs);
+  // 会把最早到期的那条挤出批次。NaN / Infinity 会让 take 直接抛错或让 deadline 变成 NaN，同样兜住。
+  const rawLimit = options.limit ?? SWEEP_BATCH_LIMIT;
+  const batchSize = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.trunc(rawLimit))
+    : SWEEP_BATCH_LIMIT;
+
+  const rawBudget = options.budgetMs ?? config.lockSweepIntervalMs;
+  const budgetMs = Number.isFinite(rawBudget)
+    ? Math.max(0, rawBudget)
+    : config.lockSweepIntervalMs;
   const deadline = Date.now() + budgetMs;
-  const readNow = (): Date => options.now ?? new Date();
+
+  const source = options.now;
+  const readNow = (): Date => {
+    if (typeof source === 'function') return source();
+    return source ?? new Date();
+  };
 
   const summary: SweepSummary = {
     scanned: 0,
@@ -195,15 +225,27 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
     failed: 0,
     hasMore: false,
   };
-  const attempted: number[] = [];
+  // 本轮 failed / skipped 的 id：这些行不会因账本置位而消失，不排除就会被同一轮反复取到。
+  const retryIds: number[] = [];
 
   for (;;) {
     const now = readNow();
+    const nowMs = now.getTime();
+
+    // 清掉已过退避期的记录，避免 Map 无界增长。
+    for (const [lockId, retryAt] of retryAfterByLockId) {
+      if (retryAt <= nowMs) retryAfterByLockId.delete(lockId);
+    }
+
+    // 只排除「本轮失败/跳过」与「退避中」的 id。成功回收的行已因 released_at 置位不会再被取到，
+    // 把它们也塞进 notIn 只会让绑定参数随批数膨胀。
+    const excluded = [...retryIds, ...retryAfterByLockId.keys()];
+
     const batch: ExpiredLock[] = await prisma.lock.findMany({
       where: {
         releasedAt: null,
         expiresAt: { lte: now },
-        ...(attempted.length > 0 ? { id: { notIn: attempted } } : {}),
+        ...(excluded.length > 0 ? { id: { notIn: excluded } } : {}),
       },
       select: { id: true, seatId: true, showId: true },
       // 固定顺序：先到期的先回收，批次边界可复现。
@@ -214,7 +256,6 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
     if (batch.length === 0) break; // 排空
 
     const statusBySeatId = await loadSeatStatuses(batch);
-    summary.scanned += batch.length;
 
     for (const lock of batch) {
       // 到点就不再启动新的一条：剩余留给下一拍，而不是把这一轮拖长。
@@ -223,7 +264,7 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
         break;
       }
 
-      attempted.push(lock.id);
+      summary.scanned += 1;
 
       try {
         const outcome = await releaseExpiredLock(
@@ -234,10 +275,13 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
 
         if (outcome.kind === 'released') {
           summary.released += 1;
+          retryAfterByLockId.delete(lock.id);
         } else if (outcome.kind === 'skipped') {
           summary.skipped += 1;
+          retryIds.push(lock.id);
         } else {
           summary.ledgerOnly += 1;
+          retryAfterByLockId.delete(lock.id);
           // 事务已提交才记这条 warn（提交失败会走下面的 catch）。
           console.warn(
             `[sweeper] 锁 ${lock.id}（座位 ${lock.seatId}）已到期，但座位状态为 ` +
@@ -246,8 +290,12 @@ export async function sweepExpiredLocks(options: SweepOptions = {}): Promise<Swe
         }
       } catch (error) {
         summary.failed += 1;
+        retryIds.push(lock.id);
+        // 失败锁退避：否则它每轮都排在最前、吃光预算，其余到期座位被永久顺延。
+        retryAfterByLockId.set(lock.id, nowMs + RETRY_BACKOFF_MS);
         console.warn(
-          `[sweeper] 回收锁 ${lock.id}（座位 ${lock.seatId}）失败，本拍跳过，下一拍重试`,
+          `[sweeper] 回收锁 ${lock.id}（座位 ${lock.seatId}）失败，本拍跳过，` +
+            `${RETRY_BACKOFF_MS / 1000}s 后再试`,
           error,
         );
       }
@@ -304,7 +352,9 @@ function tick(clock: () => Date): void {
     if (activeRounds > maxConcurrentRounds) maxConcurrentRounds = activeRounds;
 
     try {
-      const summary = await sweepExpiredLocks({ now: clock() });
+      // 传函数而不是 `clock()`：`sweepExpiredLocks` 每取一批求值一次，
+      // 长轮里中途到期的锁不必再等一整轮（整轮固定同一时刻会让「每批重取」形同虚设）。
+      const summary = await sweepExpiredLocks({ now: clock });
       // `skipped` 也要打：整轮全是 skipped 时（例如锁一直被他人抢先）一条日志都没有的话，
       // 永久跳过的锁就完全不可观测。
       if (

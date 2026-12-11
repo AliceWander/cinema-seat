@@ -105,11 +105,10 @@ async function waitForSeatStatus(
  * PostgreSQL 里等待行锁的后端会出现在 pg_stat_activity（wait_event_type='Lock'）里，
  * 比固定 sleep 猜时序可靠：用它把「本轮已读完到期集合、还没处理到这一条」的窗口钉死。
  *
- * 返回 `false` 表示**观测不了**（缺 `pg_read_all_stats` 权限、或 Prisma 生成的语句文本变了），
- * 此时调用方应当跳过该用例，而不是把「观测不到」报成「扫描器坏了」。
- * 超时（观测得到、但扫描器确实没卡住）仍然抛错。
+ * 匹配前先把空白压成单空格（Prisma 会换行排版），并用 `.*` 容忍 `"public".` 这类 schema 前缀。
+ * 探不到时**抛错**而不是跳过：这两条并发用例是 NFR-2 的关键证据，静默跳过等于没有证据。
  */
-async function waitForBlockedLedgerUpdate(timeoutMs = 3_000): Promise<boolean> {
+async function waitForBlockedLedgerUpdate(timeoutMs = 3_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     let waiting: number;
@@ -120,16 +119,19 @@ async function waitForBlockedLedgerUpdate(timeoutMs = 3_000): Promise<boolean> {
         WHERE datname = current_database()
           AND state = 'active'
           AND wait_event_type = 'Lock'
-          AND query LIKE '%UPDATE%"lock" SET%"released_at"%'
+          AND regexp_replace(query, '[[:space:]]+', ' ', 'g') ~* 'update .*"lock" set "released_at"'
       `;
       waiting = rows[0]?.waiting ?? 0;
-    } catch {
-      return false;
+    } catch (error) {
+      throw new Error(
+        '无法观测行锁阻塞：需要 pg_read_all_stats / pg_monitor 权限，且探测正则需与 Prisma 生成的 ' +
+          `UPDATE "lock" SET "released_at" 语句形态匹配。原始错误：${String(error)}`,
+      );
     }
-    if (waiting > 0) return true;
+    if (waiting > 0) return;
     await sleep(20);
   }
-  throw new Error('扫描器未在预期时间内卡在账本更新上');
+  throw new Error('扫描器未在预期时间内卡在账本更新上（探测正则：update .*"lock" set "released_at"）');
 }
 
 beforeAll(async () => {
@@ -255,11 +257,49 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
     expect((await lockRow(healthyLock.id))?.releasedAt).not.toBeNull();
 
     // 下一轮它已不在待回收集合里：孤儿行只清一次账本，不会长期占据批次队首。
-    const next = await sweepExpiredLocks({ now });
-    expect(next.ledgerOnly).toBe(0);
+    // 用 warn 是否再次提到这条锁来判断（比 `ledgerOnly === 0` 稳：库里可能有别人的到期锁）。
+    warn.mockClear();
+    await sweepExpiredLocks({ now });
+    expect(warn.mock.calls.some((call) => String(call[0]).includes(`锁 ${lock.id}（`))).toBe(false);
   });
 
-  it('扫描与取消并发：账本条件更新影响 0 行 → 本轮跳过，不改座位状态', async (ctx) => {
+  it('阻塞探测本身有效（正向对照）：自己造一条被卡的账本更新，探测必须看见', async () => {
+    const seatId = await createSeat('locked');
+    const lock = await createLock(seatId, { expiresAt: new Date(Date.now() - 1_000) });
+
+    let markRowHeld: () => void = () => undefined;
+    const rowHeld = new Promise<void>((resolve) => {
+      markRowHeld = resolve;
+    });
+    let releaseBlocker: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+
+    const blocker = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "lock" WHERE "id" = ${lock.id} FOR UPDATE`;
+      markRowHeld();
+      await gate;
+    });
+    await rowHeld;
+
+    // 与扫描器同形态的 UPDATE（同样是 Prisma 生成的 SQL），只是由本用例直接发出。
+    // 它若探测不到，说明探测正则/权限有问题 —— 那两条并发用例的证据也就不成立了。
+    // 注意：Prisma 的 PrismaPromise 是惰性的，必须立刻 `.catch` 一次才会真正发出查询。
+    const blocked = prisma.lock
+      .updateMany({ where: { id: lock.id }, data: { releasedAt: new Date() } })
+      .catch(() => undefined);
+
+    try {
+      await expect(waitForBlockedLedgerUpdate(3_000)).resolves.toBeUndefined();
+    } finally {
+      releaseBlocker();
+      await blocker;
+      await blocked;
+    }
+  });
+
+  it('扫描与取消并发：账本条件更新影响 0 行 → 本轮跳过，不改座位状态', async () => {
     const now = new Date('2026-12-11T10:00:00.000Z');
     const cancelledAt = new Date(now.getTime() + 500);
 
@@ -290,20 +330,14 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
 
     const sweepStartedAt = Date.now();
     const sweep = sweepExpiredLocks({ now });
+    await waitForBlockedLedgerUpdate();
 
-    if (!(await waitForBlockedLedgerUpdate())) {
-      // 观测不了阻塞（权限 / 语句文本形态）：夹具收拾干净后跳过，不报成失败。
-      releaseBlocker();
-      await blocker;
-      await sweep;
-      ctx.skip();
-    }
-
-    // 时序前提：检测到阻塞时，扫描器那条事务还没超出 2s 预算 —— 否则下面的断言测的就不是
+    // 时序前提：检测到阻塞时，扫描器那条事务还没超出 500ms 预算 —— 否则下面测的就不是
     // 「取消抢先」而是「事务超时」了。慢机上这条会先红，给出的是准确的原因。
-    expect(Date.now() - sweepStartedAt, '阻塞检测超出回收事务 2s 预算，本用例时序不成立').toBeLessThan(
-      1_500,
-    );
+    expect(
+      Date.now() - sweepStartedAt,
+      '阻塞检测超出回收事务 500ms 预算，本用例时序不成立',
+    ).toBeLessThan(400);
 
     // 「取消」抢先：把 B 的账本置位并提交（座位状态由取消方决定，这里保持 locked）。
     await prisma.lock.update({
@@ -326,7 +360,53 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
     expect(await seatStatus(secondSeatId)).toBe('locked');
   });
 
-  it('扫描与「他人重锁」并发：座位被别人重新锁走后，扫描器不得再动它', async (ctx) => {
+  it('状态机没赢下跃迁时整条回滚：座位被别人改走后 released_at 必须保持为空', async () => {
+    const now = new Date('2026-12-11T10:00:00.000Z');
+    const seatId = await createSeat('locked');
+    const lock = await createLock(seatId, { expiresAt: new Date(now.getTime() - 1_000) });
+
+    let markRowHeld: () => void = () => undefined;
+    const rowHeld = new Promise<void>((resolve) => {
+      markRowHeld = resolve;
+    });
+    let releaseBlocker: () => void = () => undefined;
+    const blockerGate = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+
+    // 扫描器读完批次（座位快照是 locked）后卡在账本更新上；此刻另一条路径把座位放回可选，
+    // 但**不**碰账本 —— 于是扫描器的账本更新仍会命中 1 行，状态机却必然 0 行。
+    const blocker = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "lock" WHERE "id" = ${lock.id} FOR UPDATE`;
+      markRowHeld();
+      await blockerGate;
+      await transitionSeat(tx, { seatId, showId, from: 'locked', to: 'available' });
+    });
+    await rowHeld;
+
+    const before = getLockSweeperStats();
+    const sweepStartedAt = Date.now();
+    const sweep = sweepExpiredLocks({ now });
+    await waitForBlockedLedgerUpdate();
+    expect(
+      Date.now() - sweepStartedAt,
+      '阻塞检测超出回收事务 500ms 预算，本用例时序不成立',
+    ).toBeLessThan(400);
+
+    releaseBlocker();
+    await blocker;
+
+    const summary = await sweep;
+
+    // 回滚分支：账本已置位但状态机返回 false → 抛错回滚整条，记 skipped。
+    expect(summary.skipped).toBeGreaterThanOrEqual(1);
+    expect(summary.failed).toBe(0);
+    expect((await lockRow(lock.id))?.releasedAt).toBeNull(); // 半态没有提交
+    expect(await seatStatus(seatId)).toBe('available');
+    expect(getLockSweeperStats().rounds).toBe(before.rounds); // 没跑定时器，只是确认没被顺带改动
+  });
+
+  it('扫描与「他人重锁」并发：座位被别人重新锁走后，扫描器不得再动它', async () => {
     const now = new Date('2026-12-11T10:00:00.000Z');
     const seatId = await createSeat('locked');
     const staleLock = await createLock(seatId, { expiresAt: new Date(now.getTime() - 1_000) });
@@ -353,17 +433,11 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
 
     const sweepStartedAt = Date.now();
     const sweep = sweepExpiredLocks({ now });
-
-    if (!(await waitForBlockedLedgerUpdate())) {
-      releaseBlocker();
-      await blocker;
-      await sweep;
-      ctx.skip();
-    }
-
-    expect(Date.now() - sweepStartedAt, '阻塞检测超出回收事务 2s 预算，本用例时序不成立').toBeLessThan(
-      1_500,
-    );
+    await waitForBlockedLedgerUpdate();
+    expect(
+      Date.now() - sweepStartedAt,
+      '阻塞检测超出回收事务 500ms 预算，本用例时序不成立',
+    ).toBeLessThan(400);
 
     releaseBlocker();
     await blocker;
@@ -375,7 +449,6 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
     const summary = await sweep;
 
     // 扫描器看到的是「账本已被置位」：跳过，座位保持新主人锁着的状态。
-    expect(summary.released).toBe(0);
     expect(summary.skipped).toBeGreaterThanOrEqual(1);
     expect(summary.failed).toBe(0);
     expect(await seatStatus(seatId)).toBe('locked');
@@ -404,15 +477,15 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
       markRowHeld = resolve;
     });
 
-    // 占住「先到期」那条锁的行，长于回收事务的 2s 预算 → 该条以事务超时失败。
+    // 占住「先到期」那条锁的行，长于回收事务的 500ms 预算 → 该条以事务超时失败。
     const blocker = prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "lock" WHERE "id" = ${stuckLock.id} FOR UPDATE`;
       markRowHeld();
-      await sleep(2_500);
+      await sleep(1_200);
     });
     await rowHeld;
 
-    // 总预算给足（6s）：卡住的那条要吃掉 ~2.5s，默认 1s 预算会让本轮直接收手，
+    // 总预算给足（6s）：卡住的那条要吃掉 ~1.2s，默认 1s 预算会让本轮直接收手，
     // 就测不到「同轮其他锁照常回收」这件事了。
     const summary = await sweepExpiredLocks({ now, budgetMs: 6_000 });
     await blocker;
@@ -421,17 +494,71 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
     expect(summary.released).toBeGreaterThanOrEqual(1);
     expect(await seatStatus(healthySeatId)).toBe('available');
     expect((await lockRow(healthyLock.id))?.releasedAt?.toISOString()).toBe(now.toISOString());
-    // 失败那条整条回滚：账本与座位都保持原样，等下一拍重试。
+    // 失败那条整条回滚：账本与座位都保持原样。
     expect(await seatStatus(stuckSeatId)).toBe('locked');
     expect((await lockRow(stuckLock.id))?.releasedAt).toBeNull();
     expect(warn.mock.calls.some((call) => String(call[0]).includes(String(stuckLock.id)))).toBe(
       true,
     );
 
-    // 下一拍（行锁已释放）把它补上 —— 失败不会把这条锁永久漏掉。
-    const retry = await sweepExpiredLocks({ now });
+    // 失败锁有 30s 退避：紧接着的一拍不会再去碰它（否则队首那条每轮吃光预算，
+    // 其余到期座位被无限顺延）。
+    await sweepExpiredLocks({ now });
+    expect(await seatStatus(stuckSeatId)).toBe('locked');
+    expect((await lockRow(stuckLock.id))?.releasedAt).toBeNull();
+
+    // 退避到期（把注入的时钟拨过 30s）后补上 —— 失败不会把这条锁永久漏掉。
+    const later = new Date(now.getTime() + 31_000);
+    const retry = await sweepExpiredLocks({ now: later });
     expect(retry.released).toBeGreaterThanOrEqual(1);
     expect(await seatStatus(stuckSeatId)).toBe('available');
+  });
+
+  it('本轮 notIn 去重：skipped 的锁不会被同轮反复取到（否则回滚掉的半态会被再清一次）', async () => {
+    const now = new Date('2026-12-11T10:00:00.000Z');
+
+    // 批大小 1：每批只取一条，下一批必然又轮到这条 skipped 的锁 —— 除非它进了本轮 notIn。
+    const seatId = await createSeat('locked');
+    const lock = await createLock(seatId, { expiresAt: new Date(now.getTime() - 1_000) });
+
+    let markRowHeld: () => void = () => undefined;
+    const rowHeld = new Promise<void>((resolve) => {
+      markRowHeld = resolve;
+    });
+    let releaseBlocker: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+
+    // 扫描器读完批次（座位快照 locked）后卡在账本更新上；此时座位被改回可选但不碰账本，
+    // 于是账本更新命中 1 行、状态机 0 行 → 抛错回滚 → skipped，账本 released_at 仍为空。
+    const blocker = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "lock" WHERE "id" = ${lock.id} FOR UPDATE`;
+      markRowHeld();
+      await gate;
+      await transitionSeat(tx, { seatId, showId, from: 'locked', to: 'available' });
+    });
+    await rowHeld;
+
+    const sweepStartedAt = Date.now();
+    const sweep = sweepExpiredLocks({ now, limit: 1, budgetMs: 6_000 });
+    await waitForBlockedLedgerUpdate();
+    expect(
+      Date.now() - sweepStartedAt,
+      '阻塞检测超出回收事务 500ms 预算，本用例时序不成立',
+    ).toBeLessThan(400);
+
+    releaseBlocker();
+    await blocker;
+
+    const summary = await sweep;
+
+    expect(summary.skipped).toBeGreaterThanOrEqual(1);
+    expect(summary.scanned).toBe(1); // 只尝试过一次：skipped 的行进了 notIn
+    // 去掉 notIn 时，同一轮会再取到它；此时座位已是 available → 走 ledger-only 把 released_at 置位，
+    // 这里就会变红（回滚掉的半态被同一轮又写了一次）。
+    expect((await lockRow(lock.id))?.releasedAt).toBeNull();
+    expect(await seatStatus(seatId)).toBe('available');
   });
 
   it('limit 是批大小而不是轮大小：一轮内继续取批直到排空', async () => {
@@ -473,6 +600,24 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
     }
   });
 
+  it('limit / budgetMs 传 NaN / Infinity 时回落到默认值，不整轮抛错也不让预算失效', async () => {
+    const now = new Date('2026-12-11T10:00:00.000Z');
+    const seatId = await createSeat('locked');
+    const lock = await createLock(seatId, { expiresAt: new Date(now.getTime() - 1_000) });
+
+    // NaN 会让 Prisma 的 take 直接抛错；Infinity 会让 deadline 变成 NaN、预算静默失效。
+    // 两者都必须回落到默认值，本轮照常回收。
+    const summary = await sweepExpiredLocks({
+      now,
+      limit: Number.NaN,
+      budgetMs: Number.POSITIVE_INFINITY,
+    });
+
+    expect(summary.released).toBeGreaterThanOrEqual(1);
+    expect(await seatStatus(seatId)).toBe('available');
+    expect((await lockRow(lock.id))?.releasedAt).not.toBeNull();
+  });
+
   it('总预算用尽即收手：剩余留给下一拍（hasMore 置位）', async () => {
     const now = new Date('2026-12-11T10:00:00.000Z');
     const firstSeatId = await createSeat('locked');
@@ -486,6 +631,8 @@ describe('sweepExpiredLocks：I/O 矩阵', () => {
     const starved = await sweepExpiredLocks({ now, budgetMs: 0 });
 
     expect(starved.hasMore).toBe(true);
+    // scanned 只算「真正尝试过」的条数：一条都没启动就必须是 0（不是取到的批大小）。
+    expect(starved.scanned).toBe(0);
     expect(starved.released).toBe(0);
     expect(await seatStatus(firstSeatId)).toBe('locked');
     expect((await lockRow(firstLock.id))?.releasedAt).toBeNull();
@@ -577,7 +724,7 @@ describe('周期调度（startLockSweeper / stopLockSweeper）', () => {
       markRowHeld = resolve;
     });
 
-    // 让第一轮卡在行锁上直到事务超时（2s > 1s 周期），必然与下一拍相撞。
+    // 让第一轮卡在行锁上，长于 1s 扫描周期，必然与下一拍相撞。
     const blocker = prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "lock" WHERE "id" = ${lock.id} FOR UPDATE`;
       markRowHeld();
@@ -679,8 +826,30 @@ describe('周期调度（startLockSweeper / stopLockSweeper）', () => {
 
     // 收到 SIGTERM 后必须在 5s 内退出（shutdown 里对扫描器的等待有 3s 上限）。
     expect(exit, `收到 SIGTERM 后进程未在 5s 内退出：\n${output}`).not.toBeNull();
+
+    // 平台中立的三条：进程已终止、端口不再监听、进程确实没了。
+    // POSIX 优雅退出是 code=0；Windows 没有真 SIGTERM（kill 即强杀，code=null + signal=SIGTERM），
+    // 所以这里断言「终止方式可达」而不是写死 0。
+    expect(
+      exit?.code === 0 || exit?.signal !== null,
+      `退出状态异常：code=${String(exit?.code)} signal=${String(exit?.signal)}`,
+    ).toBe(true);
+    await waitFor(
+      async () => {
+        try {
+          await fetch(`http://127.0.0.1:${port}/health`);
+          return false;
+        } catch {
+          return true;
+        }
+      },
+      2_000,
+      'SIGTERM 后端口仍在监听（server.close 没跑到）',
+    );
+
     if (process.platform !== 'win32') {
-      // Windows 没有真 SIGTERM（kill 即强杀），优雅退出码只能在 POSIX 上断言。
+      // 只有在真有信号投递的平台上，才谈得上「优雅关闭日志 + 0 退出码」。
+      expect(output).toContain('正在关闭');
       expect(exit?.code).toBe(0);
     }
   });

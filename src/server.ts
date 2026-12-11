@@ -24,8 +24,18 @@ async function stopSweeperWithTimeout(): Promise<void> {
     timer = setTimeout(resolve, STOP_SWEEPER_TIMEOUT_MS);
   });
 
+  // 两个分支都在这里处理掉：超时放弃等待后，`stopping` 仍可能稍后拒绝 —— 不在这里挂 handler，
+  // 它会变成未处理拒绝；而一旦它向上抛，后面的 server.close / $disconnect / exit 全被跳过。
+  const stopping = stopLockSweeper().then(
+    () => true,
+    (error: unknown) => {
+      console.warn('[api] 停扫描器时出错，继续关闭', error);
+      return true;
+    },
+  );
+
   try {
-    const stopped = await Promise.race([stopLockSweeper().then(() => true), timeout.then(() => false)]);
+    const stopped = await Promise.race([stopping, timeout.then(() => false)]);
     if (!stopped) {
       console.warn(`[api] 扫描器 ${STOP_SWEEPER_TIMEOUT_MS}ms 内未收尾，放弃等待，继续关闭`);
     }
