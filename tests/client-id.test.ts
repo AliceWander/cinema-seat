@@ -56,6 +56,24 @@ describe('web/src/client-id', () => {
     expect(() => requireClientId(fakeRequest(id))).not.toThrow();
   });
 
+  it('写后回读：存储里的最终值（可能是另一标签页写的）被采用，而不是自己刚生成的', () => {
+    const OTHER_TAB_ID = 'other-tab-client-0001';
+    const realSetItem = globalThis.localStorage.setItem.bind(globalThis.localStorage);
+
+    // 模拟另一标签页在「本页写入」与「本页回读」之间写入了自己的 id：存储最终值是它的。
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation((key, value) => {
+      realSetItem(key, value);
+      realSetItem(key, OTHER_TAB_ID);
+    });
+
+    const id = getClientId();
+
+    expect(id).toBe(OTHER_TAB_ID);
+    expect(globalThis.localStorage.getItem(globalThis.localStorage.key(0) ?? '')).toBe(OTHER_TAB_ID);
+    // 采用回读值之后，进程内也稳定在它上面。
+    expect(getClientId()).toBe(OTHER_TAB_ID);
+  });
+
   it('localStorage 不可用（隐私模式）时仍给出合法且进程内稳定的 id', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new Error('storage denied');

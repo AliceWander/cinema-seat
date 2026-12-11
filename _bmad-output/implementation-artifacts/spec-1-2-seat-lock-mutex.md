@@ -81,6 +81,45 @@ context: []
 - Given 浏览器点一个可选座位，when 成功，then 该座位变灰（`seat--locked`）；when 已被抢，then 出现「已被选择」而非静默。
 - Given 页面停在该场次、另一浏览器锁了 A3，when 轮询跑过一轮（≈1s），then 未手动刷新即见 A3 变灰，且不出现错误条或 loading 闪烁。
 
+### Review Findings
+
+> 第 3 轮（四路并行：盲审 / 边界用例 / 验证缺口 / 验收审计），审查提交 `bfac1ba`（基线 `0ca845f` = frontmatter `baseline_commit`）。编号接 Review Triage Log（#59 之后）。本轮无 `bad_spec`、无 `decision_needed`。
+
+- [x] [Review][Patch] #60 `transitionSeat` 跃迁白名单无任何用例：删掉 `isAllowed` 全绿；README:146 与任务行声称的「非法跃迁」覆盖并不存在（#34 的修复无断言）[src/seat/seat-state.ts:20]
+- [x] [Review][Patch] #61 「TTL 在赢下跃迁后才计算」的断言观察不到回归：赢家是最先拿到连接的请求，事务内/外计算只差毫秒，`[115s, 120s]` 恒过（#57 的修复无断言）[tests/concurrency/lock-mutex.test.ts:84]
+- [x] [Review][Patch] #62 README 测试数与目录树不符：写「49 项」，实际 `it(` 计数 55（9 文件）；`tests/` 树缺 `config.test.ts`、`error-code-contract.test.ts` [README.md:24]
+- [x] [Review][Patch] #63 `decision-log` 检查清单勾了「每条依据指向 FR / NFR / ADR 编号」，同文件统计行写「余 11 条未指向」——自相矛盾 [decision-log.md:361]
+- [x] [Review][Patch] #64 锁座非 409 失败路径（网络错误 / 500 → 「锁座失败」提示）无用例，删掉 `else` 分支全绿 [web/src/App.tsx:245]
+- [x] [Review][Patch] #65 在途锁座以失败结束后，提示条仍显示「正在锁定上一个座位，请稍候…」（`catch` 未清 `lockNotice`）[web/src/App.tsx:239]
+- [x] [Review][Patch] #66 README 手工释放 SQL：`released_at = now()` 按会话时区写入 `TIMESTAMP(3)`，与 Prisma 的 UTC 值差 8 小时；正文说「按锁号」，SQL 却按 `seat_id` 过滤 [README.md:78]
+- [x] [Review][Patch] #67 `tests/app-lock.dom.test.tsx` 无 `cleanup()`：vitest 未开 `globals`，RTL 不会自动卸载，9 个用例的组件全部残留 [tests/app-lock.dom.test.tsx:167]
+- [x] [Review][Patch] #68 `clientId` 写后回读无用例（改回 `cached = created` 五条全过）；且回读只让「后写的标签页」采用存储值，先加载的标签页仍保留内存旧 id，注释与 Implementation Notes 把保证范围说大了 [web/src/client-id.ts:58]
+
+> **处置（2026-12-11，9 条全部已修）**：
+> - #60 → `tests/lock.test.ts` 新增 2 项直调 `transitionSeat`：假事务客户端证明白名单在触库前拒绝（`updateMany` 零调用）；白名单内由 DB 按影响行数判定。
+> - #61 → `lock-mutex.test.ts` 新增「另一事务 `FOR UPDATE` 持锁 2.5s」用例，断言赢家剩余窗口 ≥ 119s；原断言保留为粗筛并改正注释。
+> - #62 → README 改为 62 项，目录树补 `config.test.ts`、`error-code-contract.test.ts`。
+> - #63 → `decision-log` 检查清单该项改为未勾选（26 / 37）；回补 11 条依据属人工判断，留给团队。
+> - #64 → DOM 用例补「网络出错」「500」两条，断言出现 `锁座失败` 提示。
+> - #65 → `catch` 内 `setLockNotice(null)`，补 1 条用例。
+> - #66 → `now() AT TIME ZONE 'UTC'`，正文改「按座位释放」。
+> - #67 → `afterEach(cleanup())`。
+> - #68 → `client-id.test.ts` 补回读用例；代码注释改写为保证的真实范围。**遗留给 1.5**：已加载的标签页不会随另一标签页的写入更新内存里的 clientId（需 `storage` 事件），做限购前必须处理。
+>
+> 验证：`npm run typecheck` 无错；`npm test` 9 文件 / 62 项全绿。变异验证 4/4 击杀（#60 / #61 / #65 / #68）。
+
+#### Rejected
+
+- #69 **low** — 旧场次 POST 的 `finally { setLockingSeatId(null) }` 会清掉新场次的在途锁标记 [web/src/App.tsx:251]。属实；但触发需要「POST 在途时切场次、并在旧请求返回前再点座」，窗口只在重并发下可达；后果是重复 POST 与对自己的锁显示「已被选择」，服务端无损。修复需新增请求序号守卫，按规则拒绝；建议并入 1.4（取消锁会重构同一段）。
+- #70 **false** — 「POST 超时被当失败」：服务端最坏 3s + 5s = 8s [src/seat/lock.service.ts:69]，小于 web 端 10s [web/src/api.ts:52]；且失败路径会补拉座位图按库事实显示 [web/src/App.tsx:249]。
+- #71 **low** — `global-setup` 只探表不探偏唯一索引：索引缺失时 `lock.test.ts:307`（断言 P2002）会红，不是静默；且仅在偏离 README 的 `db push` 路径下出现。
+- #72 **low** — spec `status: done` / `sprint-status` `review` / README「已落地」不一致：流程中间态，本轮评审第 6 步同步 sprint-status；修法即改 spec。
+- #73 **low** — pending 座位无独立视觉态 / `aria-busy`：POST 通常毫秒级完成，无 AC 要求；需加 class 与属性。
+- #74 **low** — 切回标签页不立即刷新：下一拍（≤1s）即刷新，符合 spec「仅 `visible` 时轮询」；需加 `visibilitychange` 监听。
+- #75 **low** — `parseIdParam` 边界值（`0` / `2147483648` / `0000000001` / `1.0` / `-1`）无用例：只有手工拼 URL 才触达；逐一核对均落 400 [src/seat/params.ts:12]。
+- #76 **low** — `transitionSeat` 把「非法跃迁」与「并发败者」都返回 false：唯一调用方写死 `available→locked`，不可达；区分需新增错误类型。
+- #77 **low** — P2002 不区分约束来源：`lock` 表只有主键与偏唯一索引，主键冲突仅在序列失步时出现；需加 `meta.target` 判断。
+
 ## Implementation Notes
 
 - **`Lock` 不设 Prisma 关系**（`Seat` 不反向）：账本对座位没有级联语义，`seat_id`/`show_id` 只是普通列，索引由 `@@index([seatId, releasedAt])` + 迁移里的偏唯一索引承担。**代价**：删场次不会级联删锁（`prisma.seat.deleteMany` 也带不走锁），`tests/lock.test.ts` / `tests/concurrency/lock-mutex.test.ts` 的 `afterAll` 都是「先删锁再删座」；1.3 的扫描器要能容忍这类孤儿锁（或届时补外键，需人工决定）。
@@ -183,7 +222,7 @@ context: []
 **Commands:**
 - `npm run typecheck` -- 无 TS 错误
 - `npm run db:migrate && npm run db:seed` -- 迁移成功；`SELECT indexdef FROM pg_indexes WHERE tablename='lock'` 返回 3 条，其中 `lock_seat_id_show_id_active_key ... WHERE (released_at IS NULL)`
-- `npm test` -- 9 个测试文件 / **55 项全绿**（1.1 的 21 项 + 本故事 34 项），含 N=100 并发、锁座 P95≤300ms、座位图 P95≤200ms 两条性能断言
+- `npm test` -- 9 个测试文件 / **62 项全绿**（1.1 的 21 项 + 本故事 41 项，其中第 3 轮评审补入 7 项），含 N=100 并发、锁座 P95≤300ms、座位图 P95≤200ms 两条性能断言；第 3 轮补测共 7 项，其中 4 项已做变异验证（撤掉 `isAllowed` / 把 `expiresAt` 挪回事务外 / 删 `catch` 里的 `setLockNotice(null)` / 改回 `cached = created`，对应用例逐一变红；变异 2 下旧的 `[115s, 120s]` 断言仍绿，坐实 #61）
 
 **Manual checks:**
 - 两个浏览器（独立 localStorage）同点一座位：一方变灰，另一方 1s 内看到并收到「已被选择」

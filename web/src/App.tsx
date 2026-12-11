@@ -239,6 +239,8 @@ export default function App() {
       } catch (error) {
         if (!isCurrentShow()) return;
 
+        // 请求已结束：不能再留着「正在锁定上一个座位，请稍候…」——那是只在途时才成立的话。
+        setLockNotice(null);
         if (error instanceof ApiError && error.code === API_ERROR_CODES.SEAT_NOT_AVAILABLE) {
           // 409：座位已被别人先锁，或已售 —— 必须说清是「已被选择」，不能静默。
           setLockError(`${label} 已被选择，请换一个座位`);

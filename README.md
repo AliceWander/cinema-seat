@@ -21,7 +21,7 @@
 | 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
 | 方案 · 项目上下文 | ✅ 完成 | `AGENTS.md`：12 条实现规则（交付前改名为 `project-context.md`） |
 | 方案 · 冲刺规划 | ✅ 完成 | `sprint-status.yaml`：14 条故事全部 `backlog`（过程证据起点） |
-| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、Story 1.2 并发锁座（49 项测试全绿，含 N=100 并发与 P95） |
+| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、Story 1.2 并发锁座（62 项测试全绿，含 N=100 并发与 P95） |
 | 复盘与交付 | ⬜ 未开始 | — |
 
 > 本节随课程推进同步更新。仓库中未出现的产物，即代表尚未生成——不以计划代替事实。
@@ -75,14 +75,16 @@ SELECT id, seat_id, show_id, holder_id, expires_at
 FROM "lock" WHERE released_at IS NULL ORDER BY expires_at;
 ```
 
-再按锁号释放这一把（同一条事务原则：先置 `released_at`，再把座位放回 `available`）：
+再按座位释放这一把（同一条事务原则：先置 `released_at`，再把座位放回 `available`）：
 
 ```sql
 BEGIN;
-UPDATE "lock" SET released_at = now() WHERE seat_id = <SEAT_ID> AND released_at IS NULL;
+UPDATE "lock" SET released_at = now() AT TIME ZONE 'UTC' WHERE seat_id = <SEAT_ID> AND released_at IS NULL;
 UPDATE "seat" SET status = 'available' WHERE id = <SEAT_ID> AND status = 'locked';
 COMMIT;
 ```
+
+`AT TIME ZONE 'UTC'` 不能省：`released_at` 是 `TIMESTAMP(3)`（无时区），Prisma 写入的是 UTC 值，而裸 `now()` 会按 psql 会话时区换算，在东八区会差 8 小时。
 
 只想清掉全场次的有效锁时，把两句的 `seat_id = <SEAT_ID>` 换成 `show_id = <SHOW_ID>`（座位那条对应换成 `WHERE show_id = <SHOW_ID> AND status = 'locked'`）。注意：重置后重新 `npm run db:seed` 会把种子场次的座位状态写回 80/10/6，但不会删锁表里的行。
 
@@ -142,6 +144,8 @@ cinema-seat/
 │   └── src/                 # main.tsx、App.tsx（1s 轮询）、SeatMap.tsx、api.ts、client-id.ts、types.ts、seat-map.css
 ├── tests/
 │   ├── global-setup.ts      ✅ 真实库探测 + 缺失表（seat/show/lock）时补迁移（禁止 mock/SQLite 顶替）
+│   ├── config.test.ts       ✅ DATABASE_URL 运行时严格 + TTL=120 钉值（ADR-2）
+│   ├── error-code-contract.test.ts ✅ web 与后端错误码键集双向相等（禁止手抄漂移）
 │   ├── seat-map.test.ts     ✅ 座位图接口与边界（supertest + Vitest）
 │   ├── lock.test.ts         ✅ 锁座 I/O 矩阵 + 非法跃迁 + 偏索引兜底 + P95
 │   ├── concurrency/lock-mutex.test.ts ✅ N=100 并发抢同座（NFR-1）

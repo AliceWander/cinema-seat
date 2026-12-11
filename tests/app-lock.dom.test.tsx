@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../web/src/App';
 import { getClientId } from '../web/src/client-id';
@@ -35,6 +35,8 @@ const POLL_MS = 1000;
 let statuses: Record<number, SeatStatus> = {};
 let pollFails = false;
 let lockResult: 201 | 409 = 201;
+/** 锁座请求的异常出口：网络层抛错 / 服务端 500。null 表示按 lockResult 正常回包。 */
+let lockFailure: 'network' | 'server' | null = null;
 /** 把读 / 写的响应挂住，模拟「服务端迟迟不回」。 */
 let holdRead = false;
 let holdLock = false;
@@ -97,19 +99,26 @@ const fetchMock = vi.fn(async (input: string, init?: RequestInit): Promise<Respo
   if (url === '/api/shows') return json({ shows: [SHOW_A, SHOW_B] });
 
   if (init?.method === 'POST') {
+    if (lockFailure === 'network') throw new TypeError('网络断了');
+    if (lockFailure === 'server') {
+      return json({ error: { code: 'INTERNAL_ERROR', message: '服务器内部错误' } }, 500);
+    }
+
     const seatId = Number(url.split('/')[5]);
+    let response: Response;
     if (lockResult === 409) {
-      return json(
+      response = json(
         { error: { code: 'SEAT_NOT_AVAILABLE', message: '该座位已被他人锁定，请选择其他座位' } },
         409,
       );
+    } else {
+      statuses[seatId] = 'locked';
+      response = json(
+        { lock: { id: 1, seatId, expiresAt: new Date(Date.now() + 120_000).toISOString() } },
+        201,
+      );
     }
-
-    statuses[seatId] = 'locked';
-    const response = json(
-      { lock: { id: 1, seatId, expiresAt: new Date(Date.now() + 120_000).toISOString() } },
-      201,
-    );
+    // 201 与 409 都可以被挂住：要观察「在途」状态，失败回包也得能延迟。
     return holdLock ? hold(response, signal) : response;
   }
 
@@ -159,12 +168,16 @@ describe('App 锁座与轮询', () => {
     statuses = { 33: 'available', 34: 'available', 41: 'available' };
     pollFails = false;
     lockResult = 201;
+    lockFailure = null;
     holdRead = false;
     holdLock = false;
     releases = [];
   });
 
   afterEach(() => {
+    // vitest 未开 globals：Testing Library 不会自动注册 afterEach(cleanup)，必须显式卸载，
+    // 否则每个用例的 <App /> 都留在 jsdom 里，在途请求与定时器会跨用例残留。
+    cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -238,6 +251,67 @@ describe('App 锁座与轮询', () => {
     expect(container.textContent).toContain('已被选择');
     // 失败不改乐观状态：座位仍按库里的 available 显示，等下一次轮询纠正。
     expect(seatElement(container).dataset.seatStatus).toBe('available');
+  });
+
+  it('锁座请求网络出错时出现「锁座失败」提示，不静默', async () => {
+    const { container } = render(<App />);
+    await flush();
+
+    lockFailure = 'network';
+    await act(async () => {
+      seatElement(container).click();
+    });
+    await flush();
+
+    expect(alerts(container)).toHaveLength(1);
+    expect(container.textContent).toContain('A3 锁座失败');
+    expect(seatElement(container).dataset.seatStatus).toBe('available');
+  });
+
+  it('锁座接口返回 500 时出现「锁座失败」提示（带错误码），不静默', async () => {
+    const { container } = render(<App />);
+    await flush();
+
+    lockFailure = 'server';
+    await act(async () => {
+      seatElement(container).click();
+    });
+    await flush();
+
+    expect(alerts(container)).toHaveLength(1);
+    expect(container.textContent).toContain('A3 锁座失败');
+    expect(container.textContent).toContain('INTERNAL_ERROR');
+    expect(seatElement(container).dataset.seatStatus).toBe('available');
+  });
+
+  it('在途锁座以失败结束后，不再显示「正在锁定上一个座位」', async () => {
+    const { container } = render(<App />);
+    await flush();
+
+    holdLock = true;
+    lockResult = 409;
+    await act(async () => {
+      seatElement(container, 'A3').click();
+    });
+    await flush();
+
+    // 在途时点第二个座位：提示「请稍候」。
+    await act(async () => {
+      seatElement(container, 'A4').click();
+    });
+    await flush();
+    expect(container.textContent).toContain('正在锁定上一个座位');
+
+    // 第一个请求以 409 结束：已经没有在途请求，这句提示必须消失，只留「已被选择」。
+    await act(async () => {
+      releaseAll();
+    });
+    await flush();
+
+    expect(container.textContent).not.toContain('正在锁定上一个座位');
+    expect(alerts(container)).toHaveLength(1);
+    expect(container.textContent).toContain('已被选择');
+    expect(seatElement(container, 'A4').disabled).toBe(false);
   });
 
   it('锁座成功会作废在途读请求：POST 之前发出的读不覆盖乐观置灰', async () => {

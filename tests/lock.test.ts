@@ -2,6 +2,7 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { Prisma } from '../src/generated/prisma/client';
+import { transitionSeat, type SeatTransition } from '../src/seat/seat-state';
 import { config } from '../src/shared/config';
 import { prisma } from '../src/shared/db';
 
@@ -379,5 +380,57 @@ describe('POST /api/shows/:showId/seats/:seatId/lock', () => {
     durations.sort((a, b) => a - b);
     const p95 = durations[Math.ceil(durations.length * 0.95) - 1];
     expect(p95).toBeLessThanOrEqual(300);
+  });
+});
+
+describe('transitionSeat：座位状态机唯一入口', () => {
+  it('白名单外的跃迁在触达 DB 之前被拒，座位状态不变', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const seatId = await makeSeat(id, 'T', '1', 'available');
+
+    // 假的事务客户端：只认 updateMany，且一旦被调用就谎报「影响了 1 行」。
+    // 白名单若失效，跃迁会被判成功 —— 用例即红。
+    const updateMany = vi.fn(async () => ({ count: 1 }));
+    const tx = { seat: { updateMany } } as unknown as Prisma.TransactionClient;
+
+    const rejected: ReadonlyArray<Pick<SeatTransition, 'from' | 'to'>> = [
+      { from: 'available', to: 'sold' }, // 不经持锁直接售卖（FR-5 明文举例）
+      { from: 'available', to: 'available' }, // from === to
+      { from: 'sold', to: 'available' },
+      { from: 'locked', to: 'locked' },
+    ];
+
+    for (const { from, to } of rejected) {
+      await expect(transitionSeat(tx, { seatId, showId: id, from, to })).resolves.toBe(false);
+    }
+    expect(updateMany).not.toHaveBeenCalled();
+
+    const stored = await prisma.seat.findUnique({ where: { id: seatId }, select: { status: true } });
+    expect(stored?.status).toBe('available');
+  });
+
+  it('白名单内的跃迁由 DB 判定：影响行数 == 1 才算成功', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const toSold = await makeSeat(id, 'T', '2', 'locked');
+    const toAvailable = await makeSeat(id, 'T', '3', 'locked');
+    const move = (seatId: number, from: SeatTransition['from'], to: SeatTransition['to']): Promise<boolean> =>
+      prisma.$transaction((client) => transitionSeat(client, { seatId, showId: id, from, to }));
+
+    await expect(move(toSold, 'locked', 'sold')).resolves.toBe(true);
+    await expect(move(toAvailable, 'locked', 'available')).resolves.toBe(true);
+
+    const seats = await prisma.seat.findMany({
+      where: { id: { in: [toSold, toAvailable] } },
+      select: { id: true, status: true },
+    });
+    expect(seats.find((seat) => seat.id === toSold)?.status).toBe('sold');
+    expect(seats.find((seat) => seat.id === toAvailable)?.status).toBe('available');
+
+    // 过了白名单、但库里状态已不符（并发败者 / 状态已变）：条件更新影响 0 行 → false。
+    await expect(move(toSold, 'locked', 'sold')).resolves.toBe(false);
   });
 });

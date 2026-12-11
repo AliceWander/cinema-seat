@@ -75,8 +75,8 @@ describe('并发锁座互斥', () => {
     expect(succeeded).toHaveLength(1);
     expect(conflicted).toHaveLength(CONCURRENCY - 1);
 
-    // 赢家的持锁窗口必须是「赢了之后」满额的 120s，不能把排队等行锁的时间算进去。
-    // 100 并发下排队可达数百毫秒，若 expiresAt 在事务外计算，这里会明显掉到 115s 以下。
+    // 粗筛：窗口不能被明显侵蚀。它观察不到「计算挪到事务外」的回归（赢家几乎不排队），
+    // 那一层由下面的「排队等行锁」用例守住。
     const winnerExpiresAt = Date.parse(
       (succeeded[0]?.body as { lock: { expiresAt: string } }).lock.expiresAt,
     );
@@ -134,5 +134,44 @@ describe('并发锁座互斥', () => {
     expect(statusOf('B', '1')).toBe('available');
     expect(statusOf('B', '2')).toBe('sold');
     expect(stored.filter((seat) => seat.status === 'locked')).toHaveLength(1);
+  });
+
+  it('赢家排队等行锁的时间不计入 TTL：expiresAt 在赢下跃迁之后才计算', async () => {
+    const targetShowId = showId;
+    if (targetShowId === null) throw new Error('测试夹具未就绪');
+
+    const seat = await prisma.seat.create({
+      data: { showId: targetShowId, rowLabel: 'C', colLabel: '1', status: 'available' },
+    });
+
+    // 另一个事务先锁住这一行但不提交：锁座请求的条件更新必须排在它后面等。
+    const HOLD_MS = 2_500;
+    let markRowLocked: () => void = () => undefined;
+    const rowLocked = new Promise<void>((resolve) => {
+      markRowLocked = resolve;
+    });
+    const blocker = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "seat" WHERE "id" = ${seat.id} FOR UPDATE`;
+      markRowLocked();
+      await new Promise<void>((resolve) => setTimeout(resolve, HOLD_MS));
+    });
+    await rowLocked;
+
+    const sentAt = Date.now();
+    const response = await request(app)
+      .post(`/api/shows/${targetShowId}/seats/${seat.id}/lock`)
+      .set('X-Client-Id', 'blocked-client-0001');
+    const respondedAt = Date.now();
+    await blocker;
+
+    // 前提：请求确实在行锁上等了（否则下面的窗口断言什么也没证明）。
+    expect(response.status).toBe(201);
+    expect(respondedAt - sentAt).toBeGreaterThanOrEqual(HOLD_MS - 500);
+
+    // 赢下跃迁的时刻 ≈ sentAt + HOLD_MS，窗口应接近满额 120s。
+    // 若 expiresAt 挪回事务外计算，窗口会掉到 ≈ 120s − HOLD_MS（≈117.5s），落在下界之下。
+    const winnerWindowMs = Date.parse((response.body as { lock: { expiresAt: string } }).lock.expiresAt) - respondedAt;
+    expect(winnerWindowMs).toBeGreaterThanOrEqual(119_000);
+    expect(winnerWindowMs).toBeLessThanOrEqual(120_000);
   });
 });
