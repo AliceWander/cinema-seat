@@ -112,3 +112,15 @@
   status: open（2.6 落地时按实际 WHERE 建）
   summary: `order` 表没有 `show_id` 单列索引，也没有支撑按 `created_at` 排序的索引 —— 2.6 的分页查询与测试/运维按场次清理会退化成顺序扫描。
   evidence: 迁移 `20261211190000_add_order` 只建了三类索引：`order_seat_active_idx`（`(seat_id, show_id)` 偏唯一）、`order_holder_id_status_idx`、`order_status_expires_at_idx`。`order` 与 `lock` 同口径**不建外键**，所以删场次不会级联删订单，`tests/order-create.test.ts` 的 `afterAll` 与将来 2.6 的分页都只能 `WHERE show_id = ?`；现有三条索引都不以 `show_id` 打头，这个条件只能走顺序扫描（单影院演示量级无感，数据一多就退化）。2.6 若按「我的订单」倒序分页，`(holder_id, status)` 能定位到人但排序还要额外 sort，`created_at` 上也没有任何索引支撑。处置：**2.6 按实际 WHERE 与 ORDER BY 建**（预期 `(show_id, created_at)` 与/或 `(holder_id, created_at)`，仍走新建迁移 + 手写偏索引的既有风格），2.1 不提前建 —— 索引形状应由查询形状决定，提前猜测只会留下无人命中的索引，还要吃写入成本。
+
+以下为 2.2 spec 规划时拆出的范围（2026-12-11）。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-2-mock-payment-gateway.md`
+  status: open（拆为 Story 2.2b）
+  summary: 支付页 UI 与座位图 `mine` 的跨域合并不在 2.2 内，另立 Story 2.2b（照 1.4 / 1.4b 先例）。
+  evidence: 2.2 的交付物是「网关 + 统一回调 + 票表」，全是后端；支付页需要新页面、订单摘要展示、三态按钮与结果回显，属独立可评审可合并的交付面。`mine` 的合并裁定见 2.1 遗留条目（`seat-map.routes` 调 order 域只读查询取本人 `pending` 订单座位集合，`seat-map.service` 保持只认锁），它只在有支付页时才有用户可见意义，故与 UI 同批。`web/src/api.ts` 已把 `ORDER_ALREADY_EXISTS` 的顶层 `order` 摘要透传到 `ApiError.order`（D-046 事后验证），2.2b 直接用。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-2-mock-payment-gateway.md`
+  status: open（留给 3.2 / 3.3）
+  summary: 已 `closed` 的订单收到 success 回调时，2.2 只返回 409 `ORDER_NOT_PAYABLE`，不落退款记录、不告警。
+  evidence: ADR-4 的字面是「拒绝出票 + 生成退款记录 + 告警」。2.2 的裁定是先只做「拒绝」：退款记录表 `refund_record` 与告警通道由 Story 3.2（作废与退款登记）/ 3.3（对账告警）建立，此刻仓里没有任何消费方，提前建表会多一份无人读取的账本，也让 3.2 的表结构被一次无消费的推断钉死（与 D-015「不做 mock 退款回调、不为闭环而闭环」同口径）。代价是「钱已付、座位已放走」这类异常在 2.2 阶段只能被日志与 409 响应看见；3.3 对账落地后应把这条纳入告警范围。
