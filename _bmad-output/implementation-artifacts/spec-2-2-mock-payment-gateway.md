@@ -145,6 +145,29 @@ context:
 未采用（`false` / `reject`）的项不产生改动：`#12` 的告警不对称是意图要求的可见性差异，`#15` 的 timeout 快照不产生写入。
 其余 13 条归并为 8 组 patch：代码 3 组（#1+#2、#3、#11）、测试 1 组（#14 + 补一条「座位已不在 locked」的回滚用例）、文档 4 组（#4+#13、#5+#6、#7+#8、#9）。
 
+## Review Triage Log — 第 2 轮（跨故事 CR：2.2 + 2.5，2026-12-11）
+
+四层全开（`blind-hunter` + `edge-case-hunter` + `verification-gap` + 验收审计），diff 为两条故事各自的 `baseline_commit` 合并，剔除纯台账文件。2.5 侧的条目记在其 spec 的同名列。本轮只列**第 1 轮未出现**的条目（第 1 轮已裁决项的复现不算新证据，见末行）。
+
+| # | 来源 · 位置 | 主张 | 判定 | 处置 |
+|---|---|---|---|---|
+| 1 | blind · `prisma/schema.prisma:97-113` | `order` 无 `paid_at` / `closed_at`：支付时刻与关单时刻不可查，3.3 对账无时间轴 | `medium` 真实 —— 命名后果：3.3 只能靠 `created_at` 与 `expires_at` 推算，退款窗口无法定界 | **人类裁定：只补 `closed_at`，否决 `paid_at`** —— NFR-2 的「关单 ≤5s」需要落库证据（采纳）；「退款窗口」「按时间对账」在 FR-13 / FR-14 原文里都不存在，补 `paidAt` 要改 2.2 已交付的回调事务且等于赌 3.2 的形状（否决）。`paidAt` 不记技术债，落点写在 `epics.md` Story 3.2 的开放项。见 `decision-log.md` D-054 |
+| 2 | edge · `src/order/payment.service.ts:84-164` | 结算事务只依赖 Prisma `maxWait` / `timeout`，未像 `order-sweeper.ts:120` 那样 `set_config('statement_timeout')`；Prisma 的 timeout 不取消已发出的语句 | `medium` 真实 —— 被行锁阻塞的 `FOR UPDATE` 无法被本地判据中止，连接与 web 端 10s 预算一起耗尽 | patch（照抄 `order-sweeper.ts:120` 的 `SET LOCAL` 写法） |
+| 3 | blind + verification-gap · `payment.service.ts:114-118,166-192` | 三条脏库分支（`paid` 无票 → 500、P2002(`order_id`) 回读、P2002(`seat_id, show_id`) → 409）无一条用例；现有 P2002 用例直连 Prisma，绕过 `settlePayment` | `medium` 真实（缺口层已读测试并给出反证路径：删掉分支后全套仍绿） | patch（按 `tests/payment-callback.test.ts:548` 的写法补 3 条） |
+| 4 | blind · `prisma/schema.prisma:128-140` | `ticket` 缺 `(holder_id)` 索引：2.6「查自己的票」的 WHERE 正是它 | `low` 真实 —— 命名后果：2.6 一落地就是全表扫，NFR-3 无依托 | patch（`@@index([holderId])` + 新迁移） |
+| 5 | blind · `tests/payment-callback.test.ts:426` | `not.toContain(String(seatId))` 会被 404 文案里的 `orderId` 子串误命中（如 orderId=1002 / seatId=2） | `low` 真实 —— 随 id 增长必然偶发假红 | patch（改为断言错误体键集合不含 `seatId` / `holderId`） |
+| 6 | blind · `src/order/payment.routes.ts:10` | `MAX_INT4` 与正整数校验在 `src/seat/params.ts` 各一份，注释称「同口径」实为复制 | `low` 真实 —— 命名后果：第三个调用方已在本文件内分叉（`bodyOf` 变体） | patch（收进 `src/shared/`，两处引用） |
+| 7 | 验收 · `AGENTS.md` 幂等键条款 | 「幂等键统一在 `src/shared/` 实现」未兑现：判重全在 `payment.service.ts` | 真实，但修法二选一（搬代码 / 改 AGENTS.md 条款）都要动 `bmad-project-context` 受管块 | **defer**（改 agent-context 文件不属本工作流） |
+| 8 | blind + edge · `payment.routes.ts:46-62` | 回调无鉴权：任何人凭 `orderId` 可下标 `success` 造票 / `fail` 关单 | 与第 1 轮 #16 同一条，已有 defer 结论（冻结意图明写「网关不认人」） | **defer**（沿用 #16，不重复登记） |
+| 9 | blind · `prisma/schema.prisma:139` | 票表 `UNIQUE (seat_id, show_id)` 全量唯一，3.2 作废后再售无法插票 | 与第 1 轮 #17 同一条 | **defer**（沿用 #17） |
+| 10 | blind · `payment.service.ts:294`（`errors.ts`） | `orderNotPayable` 用三元把「非 closed」一律写成「已支付」 | `false` —— 该函数只在 `status ∈ {paid, closed}` 时被调用（`pending` 在 `:101` 已提前返回），枚举当前只有三值，文案恒准确；枚举扩张属假设而非可达路径 | reject |
+| 11 | blind + edge · `payment.service.ts:132-138` | 座位已不在 `locked` 被映射为**可重试**的 409，钱已收却提示重试 | `low` 真实（第 1 轮 #3 已裁决：错误码不动，仅补 warn，已落地） | reject（日常不可达——需外部改库；修法要新增错误码 = 新增公共面） |
+| 12 | blind · `payment.service.ts:76-82` | 回调载荷只有 `orderId` / `result`，无金额、币种、网关流水号 | `low` —— 无当前写入面，扩展 mock 契约要连带设计 3.3 的对账键 | reject（修法不只是直接更正） |
+| 13 | blind · `prisma/schema.prisma:129` | 票只有自增 `id`，无不可猜票号，2.6 列表可枚举 | `low` —— 本系统无入场核销面，枚举无收益 | reject（加列 + 生成规则，非直接更正） |
+| 14 | 验收 · 两份 spec front-matter | spec 写 `done`、`sprint-status` 写 `review`、README 称「已落地」 | `low` 真实（评分红线：文档与代码不一致） | patch（本 CR 收尾时按结论同步，见 2.5 台账 #5） |
+
+第 1 轮已裁决、本轮复现但**未提新证据**的条目（不计入本轮）：`#3`（脏座位 409）、`#15`（timeout 快照）、`#16`（回调鉴权）、`#17`（票表全量唯一）。
+
 ## Design Notes
 
 **为什么没有 `payment` 表。** 幂等键已是 `order_id`（ADR-4），mock 网关由请求参数决定结果、不自持状态；再加一张支付账本就要回答「`payment` 与 `order` 谁说了算」，而此刻没有第二个支付渠道。将来接真实渠道时那张表才成立（一单多笔尝试），届时以新迁移加入。

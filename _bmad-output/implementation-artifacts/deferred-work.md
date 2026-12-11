@@ -146,3 +146,12 @@
   status: resolved（2.5 的谓词就是 `status = 'pending' AND expires_at <= now`（`src/order/order-sweeper.ts` 的 `closeExpiredOrder`），「已支付但过窗」用例钉住 `paid` 不动、座位仍 `sold`、票 1 张）
   summary: 2.5 的关单扫描必须只扫 `status = 'pending'` 且已超窗的订单，否则会把「越过 300s 但已付」的订单关掉。
   evidence: 2.2 裁定「判定只认订单状态，不看 `expires_at`」：越窗但 2.5 还没关单时回调照样出票（用例「越过 300s 但订单仍 pending…先到者赢」）。若 2.5 按 `expires_at < now()` 无差别关单，就会把刚付完的 `paid` 订单改成 `closed`，等于「钱收了、座位放走」。扫描器与回调共用同一条 ADR-4 骨架（`FOR UPDATE` 订单行 → 见 `pending` 才动）时此风险自然消失，2.5 的 spec 应把它写成第一条边界。
+
+## Deferred from: code review of spec-2-2-mock-payment-gateway + spec-2-5-order-timeout-close (2026-12-11)
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-2-mock-payment-gateway.md`
+  status: open
+  summary: AGENTS.md 的「幂等键统一在 `src/shared/` 实现」未兑现 —— 判重（`FOR UPDATE` + 判定表 + P2002 回读）全部长在 `src/order/payment.service.ts` 里，`src/shared/` 没有幂等模块。
+  evidence: 2.2 的判重不是通用工具，而是「订单行锁 + 三态判定表」这一具体形状；抽成 `src/shared/` 的通用函数会把「这条订单凭什么算已结算」藏进参数里（与 D-049 拒抽通用释放函数同一理由）。修法有两条且互斥：① 把判重搬进 `src/shared/`，② 改 AGENTS.md 条款为其收窄表述（如「幂等键的**命名与唯一约束**统一，判重逻辑留在各域」）。后者要动 `bmad-project-context` 受管块，故本轮不处理；3.2 的作废幂等会第二次撞上这条，届时必须二选一。
+
+- 复用（本轮复现、结论不变，不重复登记）：`POST /api/payments/callback` 无鉴权（见上面 2.2 段「回调入口不校验身份」条）、票表 `UNIQUE (seat_id, show_id)` 全量唯一与 3.2 作废的冲突（见上面 2.2 段对应条）。两者状态仍为 `open`。

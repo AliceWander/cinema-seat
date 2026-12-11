@@ -132,6 +132,29 @@ context:
 | 18 | edge · `order-sweeper.ts:228-229` | `releaseLockedSeat` 因 `show_id` 不符返回 false 被记成「并发中被改走」，数据问题长期无人修 | `low` 真实（与 #4 同一根因） | patch（warn 文案区分两种成因） |
 | 19 | edge · 专门判定（用户点名） | 2.5 与 1.3 是否抢行 / 对同一座位两次跃迁 | **结论：均不可达** —— 2.5 的集合 O = 有超窗 `pending` 单，该单由 2.1 同事务置位锁的 `released_at`；1.3 的集合 L 只取 `released_at IS NULL`，且座位回 `available` 的三条路（2.2 出票、1.3 回收、1.4 取消）在接管后全被挡住 ⇒ O∩L=∅；首资源分别是 `order` 行与 `lock` 行，`order→seat` 与 `lock→seat` 无环，不构成死锁。脏库下即使同命中，后到者必 0 行（2.5→`order-only-race`、1.3→`ReleaseAborted` 回滚），最多多一次 ≤500ms 互等 | 记录（无需改动） |
 
+## Review Triage Log — 第 2 轮（跨故事 CR：2.2 + 2.5，2026-12-11）
+
+四层全开。本轮只列**第 1 轮未出现**的条目；第 1 轮已裁决项若被复现且无新证据，记在末行。
+
+| # | 来源 · 位置 | 主张 | 判定 | 处置 |
+|---|---|---|---|---|
+| 1 | verification-gap · `order-sweeper.ts:204-213,269-282,312-328` | `retryAfterByOrderId` 的退避递增与本轮去重（`excluded` / `notIn`）零用例；1.3 的对应实现在 `lock-timeout.test.ts:533-679` 有三条 | `medium` 真实（缺口层已读全文件并给出反证：删掉 `notIn` 与 `deferAfterFailure` 后 919 行全绿） | patch（按 `lock-timeout.test.ts:549` 的注入时钟写法补「退避窗口内不重取 / 到期后重试」） |
+| 2 | 验收 · `order-sweeper.ts:157-164` | `loadSeatStatuses` 在订单域直读 `seat` 表，违反 AGENTS.md「禁止跨模块直接读写对方的表」；spec 的 Code Map 只授权 `releaseLockedSeat` | `medium` 真实 —— 命名后果：下一个模块照抄，单表 owner 规则变成空文；状态机单入口的边界一并模糊 | patch（在 `src/seat/` 开一个批量读函数，订单域改为调用它；2.1 的同类读点一并收口） |
+| 3 | blind · `README.md:120,154-156` | 演示段标题仍写「三态」，实际 6 步含关单；第 6 步 `UPDATE` 后立刻 `SELECT status`，1s 周期未到会打印 `pending` | `low` 真实 —— 演示当场会「看起来没生效」 | patch（改标题 + 第 6 步前插 `sleep 2`） |
+| 4 | blind · `README.md:230-232` | 目录树只列到 `spec-2-2`，缺 `spec-2-5-order-timeout-close.md` | `low` 真实 | patch |
+| 5 | 验收 · 两份 spec / `sprint-status.yaml` | spec 写 `done`、追踪表写 `review`、README 称「已落地」，三处口径不一致 | `low` 真实（评分红线） | patch（CR 收尾统一为 `done`，`last_updated` 同步） |
+| 6 | blind · `tests/payment-callback.test.ts:1053` | 缺「网关 `timeout` → 2.5 关单」的串联用例：现有用例只断言仍 `pending`，关单侧靠直改 `expiresAt` | `low` 真实 —— 跨故事接缝只有两侧各自的证据，没有一条链 | patch（补 1 条：`timeout` → 注入时钟越过窗口 → 一拍内 `closed` + 座位 `available`） |
+| 7 | edge · `order-sweeper.ts:142` | `releaseLockedSeat` 只按 `seatId/showId` 释放，不校验账本归属，会放走他人的有效锁 | `false` —— 与第 1 轮 #17 同一主张，且本轮新证据指向同一结论：座位变 `available` 的三条路（2.2 出票 / 1.3 回收 / 1.4 取消）都要求 `released_at IS NULL`，接管后不成立；座位为 `locked` 时新锁无法插入（`UNIQUE ... WHERE released_at IS NULL`）。外部改库才可达，此时 `order-only-race` 只 warn 不改座位 | reject |
+| 8 | edge · `tests/concurrency/order-timeout.test.ts:652` | `toBe(1)` 是对全局到期集合的精确断言，库里有残留过期单就假红 | `false` —— 断言对象是 `summary.scanned`，在「每读一次前进 400ms」的注入时钟下由预算决定，与库内总量无关；相邻断言用的是 `>=2`，残留行只改变「被处理的是哪一条」，无断言钉住这一点。第 1 轮 #12 已作同一裁决 | reject |
+| 9 | 验收 · spec I/O 矩阵「超批」行（`:48`） | 矩阵称「本轮只处理一批，剩余留给下一拍」，实现是预算内批循环 | 真实，但修法只能改 spec 的这一句（矩阵与 Approach、与用例三处自相矛盾） | reject（改 spec 不属本工作流；记入下面的「待人类裁定」） |
+| 10 | 验收 · spec Always「≤5s 必须注入时钟验证」（`:28`） | 端到端用例用真定时器 + 1.2s 窗口，注入时钟只用于造过期态 | 真实，但第 1 轮 #2 已裁决「改文档、不改用例（真定时器证据更强）」 | reject（沿用 #2） |
+
+第 1 轮已裁决、本轮复现但**未提新证据**：#1–#7（README 系列）、#12（精确断言）、#13（硬时序守卫）、#14（`start` 幂等等缺口）、#16 / #17 / #18（座位归属相关）、#19（与 1.3 抢行）。
+
+**待人类裁定（不属 CR 处置面）**：I/O 矩阵「超批」行与实现相反。若认实现（预算内批循环，与 1.3 同构）为准，矩阵该行需在下次改 spec 时改述为「预算到点收手，剩余留给下一拍（`hasMore`）」。
+
+**跨故事裁定（已落地）**：`order.closed_at` 采纳 —— 写入点之一是**本故事**的 `order-sweeper`（写注入的扫描时钟，与 `expires_at` 判定同源），另一个是 2.2 的 fail 回调。NFR-2 的「≤5s」由此在生产库可回看，不再只有测试内断言。否决 `paid_at` 的理由见 `decision-log.md` D-054。
+
 ## Design Notes
 
 **为什么先关单后放座位。** 订单行是本故事与 2.2 的唯一同步点：2.2 用 `FOR UPDATE`，这里用条件更新，同一行锁上排队，后到者 `WHERE status='pending'` 命中 0 行即放弃。先放座位会留下「座位可选、订单 pending」的瞬间，回调再来就撞 `locked→sold` 0 行而整笔回滚 —— 钱收了票出不了。
