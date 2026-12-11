@@ -44,8 +44,9 @@ export function createOpsRouter(deps: OpsRouterDeps): Router {
   const router = Router();
 
   router.get('/locks', async (req, res) => {
-    requireOperator(req, deps.operatorToken);
+    // 先设头再过闸：403 响应同样是「随身份变化」的敏感回包，不能被代理缓存住。
     res.set('Cache-Control', 'no-store');
+    requireOperator(req, deps.operatorToken);
 
     // 一次请求只取一个「现在」：`expired` 与 `remainingSeconds` 必须出自同一时刻。
     const now = new Date();

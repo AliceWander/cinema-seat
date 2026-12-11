@@ -31,7 +31,22 @@ describe('resolveOperatorToken（Story 3.1 / 决策 5：缺失即 fail-fast）',
   });
 
   it('保留令牌原文（仅去首尾空白）', () => {
-    expect(resolveOperatorToken('  op-token-123  ')).toBe('op-token-123');
+    expect(resolveOperatorToken('  op-token-1234567  ')).toBe('op-token-1234567');
+  });
+
+  it('形状非法（太短 / 不宜放进 HTTP 头）即抛错，且文案指出「令牌要能放进 HTTP 头」', () => {
+    // 这些值都能「启动成功」，然后让运营请求恒 403 且无线索 —— 所以在配置期就拒绝。
+    for (const raw of [
+      'short-token', // 14 位
+      'token with space 123456', // 含空格
+      'token-1234567\nrest', // 含换行（trim 只去首尾）
+      '运营-token-1234567890', // 非 ASCII
+    ]) {
+      expect(() => resolveOperatorToken(raw), raw).toThrow(/形状非法/);
+    }
+    expect(() => resolveOperatorToken('short-token')).toThrow(/HTTP 头/);
+    // 边界：正好 16 位可打印 ASCII 必须通过（否则 `test-operator-token` 之外的合规令牌会被误拒）。
+    expect(resolveOperatorToken('0123456789abcdef')).toBe('0123456789abcdef');
   });
 
   it('导入 config 即抛（不会退化成「服务起来了、所有运营请求静默 403」）', async () => {

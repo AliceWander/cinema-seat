@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { toActiveLockList } from '../src/ops/locks.service';
 import type { ActiveLockRow } from '../src/seat/lock.queries';
@@ -63,7 +63,9 @@ beforeAll(async () => {
   };
   const now = Date.now();
 
-  // 三把未释放的锁：一把已过期（卡死可见形态）、两把仍有效（30s / 60s，留足请求往返余量）。
+  // 三把未释放的锁：一把已过期（卡死可见形态）、两把仍有效（120s / 180s）。
+  // 余量取分钟级而不是「几十秒」：`testTimeout` 也是 30s，满负载串行跑时 30s 的锁可能在断言前到期，
+  // 把「未过期」用例变成偶发红（语义没变，只是把墙钟风险从断言窗口里移走）。
   const expired = await prisma.lock.create({
     data: {
       showId: show.id,
@@ -79,7 +81,7 @@ beforeAll(async () => {
       showId: show.id,
       seatId: seatId('2'),
       holderId: HOLDER,
-      expiresAt: new Date(now + 30 * SECOND),
+      expiresAt: new Date(now + 120 * SECOND),
     },
   });
   nearLockId = near.id;
@@ -89,7 +91,7 @@ beforeAll(async () => {
       showId: show.id,
       seatId: seatId('3'),
       holderId: HOLDER,
-      expiresAt: new Date(now + 60 * SECOND),
+      expiresAt: new Date(now + 180 * SECOND),
     },
   });
   farLockId = far.id;
@@ -100,7 +102,7 @@ beforeAll(async () => {
       showId: show.id,
       seatId: seatId('4'),
       holderId: HOLDER,
-      expiresAt: new Date(now + 120 * SECOND),
+      expiresAt: new Date(now + 240 * SECOND),
       releasedAt: new Date(now),
     },
   });
@@ -198,10 +200,10 @@ describe('GET /api/ops/locks（矩阵行 1–3）', () => {
   });
 
   it('库里没有任何未释放的锁：200 { total: 0, locks: [] }（不是 404）', async () => {
-    // 清掉本文件夹具后，本场次之外不应有未释放的锁：其它测试文件都会在 afterAll 清自己的行，
-    // 种子也不写 `lock`（`prisma/seed.ts` 只把 10 个 seat.status 置 locked，不写账本）。
-    if (showId === null) throw new Error('测试夹具未就绪');
-    await prisma.lock.deleteMany({ where: { showId } });
+    // 断言是**全库**（`total` 不分场次），所以清理也必须覆盖全库：只删本场次的话，单文件跑或上次
+    // 崩溃留下的行会让这条误红。套件是串行（`fileParallelism: false`）且其它文件都会在 afterAll
+    // 清自己的行，故这里删「所有未释放的锁」不会踩到谁 —— 依赖的正是「串行」这一条。
+    await prisma.lock.deleteMany({ where: { releasedAt: null } });
 
     const response = await request(app)
       .get('/api/ops/locks')
@@ -209,6 +211,31 @@ describe('GET /api/ops/locks（矩阵行 1–3）', () => {
 
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ total: 0, locks: [] });
+  });
+
+  it('未授权时一次 DB 都不碰：缺令牌 / 错令牌 0 次，正确令牌恰 1 次', async () => {
+    // 注释里的承诺（「先过令牌闸再取数」）用 spy 钉住：403 路径若能顺带把取数跑掉，
+    // 未授权者就多了一个「用响应时间探测库里有没有锁」的通道。
+    const listActiveLocks = vi.fn(async () => []);
+    const spied = createApp({ listActiveLocks });
+
+    const missing = await request(spied).get('/api/ops/locks');
+    expect(missing.status).toBe(403);
+    expect(missing.headers['cache-control']).toBe('no-store');
+    expect(listActiveLocks).not.toHaveBeenCalled();
+
+    const wrong = await request(spied)
+      .get('/api/ops/locks')
+      .set('X-Operator-Token', 'not-the-token');
+    expect(wrong.status).toBe(403);
+    expect(listActiveLocks).not.toHaveBeenCalled();
+
+    const ok = await request(spied)
+      .get('/api/ops/locks')
+      .set('X-Operator-Token', OPERATOR_TOKEN);
+    expect(ok.status).toBe(200);
+    expect(ok.body).toEqual({ total: 0, locks: [] });
+    expect(listActiveLocks).toHaveBeenCalledTimes(1);
   });
 });
 

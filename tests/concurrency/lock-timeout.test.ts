@@ -1202,6 +1202,17 @@ describe('周期调度（startLockSweeper / stopLockSweeper）', () => {
       // 删掉 startLockSweeper() 调用时这一行会红。
       expect(output).toContain('[sweeper] 已启动');
 
+      // 就绪闸只判「收到任意响应」，于是「真接线下的 /health 200」此前从未被观察：把 `src/app.ts`
+      // 两个 stats getter 对调，假 stats 用例照绿、生产探针却盯错扫描器，全套不红。这里补一条：
+      // 状态码允许 503（库里可能有过期未回收的锁），但两组 `running` 必须都来自真扫描器。
+      const health = await fetch(`http://127.0.0.1:${port}/health`);
+      const healthBody = (await health.json()) as {
+        lockSweeper?: { running?: boolean };
+        orderSweeper?: { running?: boolean };
+      };
+      expect(healthBody.lockSweeper?.running, JSON.stringify(healthBody)).toBe(true);
+      expect(healthBody.orderSweeper?.running, JSON.stringify(healthBody)).toBe(true);
+
       const seatId = await createSeat('locked');
       const lock = await createLock(seatId, { expiresAt: new Date(Date.now() - 1_000) });
 

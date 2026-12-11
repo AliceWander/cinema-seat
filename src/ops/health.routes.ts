@@ -121,10 +121,55 @@ export interface HealthRouterDeps {
 }
 
 /**
- * `GET /health` —— 聚合健康探针。
+ * `/health` 里 stale 计数的**固定预算**（毫秒）。
  *
- * 查询失败不转 503（Design Note 9）：`degraded` 的判据被规格限死在三个信号，把 DB 故障吞成
- * 503 会越界，且探针「非 200 即坏」照样能报警。副作用是每拍打一条 `[api] 未预期错误`（已登记为已知限制）。
+ * 探针不能挂死：连接池被占满时 `count` 会排在别人后面一直等，`/health` 于是「不返回」——
+ * 对编排来说这比「回 500」更糟（既看不出坏，也拿不到任何信号）。到点即抛错，交给 `errorHandler` 落 500。
+ *
+ * 取 1s：与 `config.lockSweepIntervalMs` 同量级，探针的默认超时动辄 2–5s，1s 留足回包余量。
+ * **不**把超时转成 degraded：判据被规格冻结为三个可观测信号，加第四个即越界（Design Note 9 同口径）。
+ */
+const STALE_COUNT_TIMEOUT_MS = 1_000;
+
+/**
+ * 上一次**已打过日志**的健康状态（模块内记忆，不随 router 实例重置）。
+ *
+ * 秒级轮询下「持续 degraded」会灌满日志，所以只在状态**跳变**时各打一条：
+ * ok → degraded（告警）、degraded → ok（恢复）。首次观测（null → 某状态）只记录不告警。
+ */
+let lastLoggedStatus: HealthBody['status'] | null = null;
+
+/** 给这次查询套一个固定预算；超时抛普通 `Error`（→ 500），并给底层 promise 挂 handler 避免未处理拒绝。 */
+async function countStaleWithinBudget(
+  count: (now: Date) => Promise<number>,
+  now: Date,
+): Promise<number> {
+  const counting = count(now);
+  // 超时后这次查询仍可能在稍后拒绝：先挂一个 handler，否则会变成 unhandled rejection。
+  counting.catch(() => undefined);
+
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      counting,
+      new Promise<number>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`/health 的 stale 计数超过 ${STALE_COUNT_TIMEOUT_MS}ms 未返回`)),
+          STALE_COUNT_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * `/health` —— 聚合健康探针。
+ *
+ * 查询失败（含超预算）不转 503（Design Note 9）：`degraded` 的判据被规格限死在三个信号，把 DB 故障
+ * 吞成 503 会越界，且探针「非 200 即坏」照样能报警。副作用是每次失败都由 `errorHandler` 打一条
+ * `[api] 未预期错误`（不随状态跳变去重）—— 已登记为已知限制。
  */
 export function createHealthRouter(deps: HealthRouterDeps): Router {
   const router = Router();
@@ -135,7 +180,7 @@ export function createHealthRouter(deps: HealthRouterDeps): Router {
     const now = new Date();
     const lockSweeper = deps.getLockSweeperStats();
     const orderSweeper = deps.getOrderSweeperStats();
-    const staleExpiredLocks = await deps.countStaleExpiredLocks(now);
+    const staleExpiredLocks = await countStaleWithinBudget(deps.countStaleExpiredLocks, now);
 
     const { status, reasons } = evaluateHealth({
       lockSweeper,
@@ -145,8 +190,14 @@ export function createHealthRouter(deps: HealthRouterDeps): Router {
       staleToleranceMs,
     });
 
-    if (status === 'degraded') {
-      console.warn(`[health] degraded：${reasons.join('；')}`);
+    // 只在状态跳变时各打一条：持续 degraded 不重复打（秒级轮询会灌日志）。
+    if (status !== lastLoggedStatus) {
+      if (status === 'degraded') {
+        console.warn(`[health] degraded：${reasons.join('；')}`);
+      } else if (lastLoggedStatus === 'degraded') {
+        console.log('[health] 已恢复 ok');
+      }
+      lastLoggedStatus = status;
     }
 
     const body: HealthBody = {
@@ -156,6 +207,8 @@ export function createHealthRouter(deps: HealthRouterDeps): Router {
       staleExpiredLocks,
     };
 
+    // 降级前的 200 不能被共享代理缓存住复用（`/api/ops/locks` 同惯例）。
+    res.set('Cache-Control', 'no-store');
     res.status(status === 'ok' ? 200 : 503).json(body);
   });
 

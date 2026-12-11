@@ -5,11 +5,11 @@ import { defineConfig } from 'vitest/config';
  * `config` 在模块加载期 fail-fast（缺 `OPERATOR_TOKEN` 即抛），晚一步会让整套测试在收集阶段变红。
  *
  * 写在**顶层**而不是 `test.env`：`globalSetup` 在主进程先于测试环境求值，`test.env` 传不到那里。
- * 求值顺序决定了这里赋值**先于** `src/shared/config.ts` 的 `import 'dotenv/config'`，而 dotenv 默认
- * 不覆盖已存在的 env —— 所以本机 `.env` 里的真令牌在测试里**不会**生效，测试恒用这个固定值。这
- * 是有意的：测试不该随谁的 `.env` 变红或变绿。
+ * 这里**无条件赋值**（不是 `??=`）：测试恒用这个固定值，既不继承 shell 里 export 的 `OPERATOR_TOKEN`，
+ * 也不继承本机 `.env`（dotenv 不覆盖已存在的 env）。否则「令牌错了必须 403」这类字面断言会随
+ * 运行环境变红变绿 —— 测试不该随谁的 `.env` 漂移。
  */
-process.env.OPERATOR_TOKEN ??= 'test-operator-token';
+process.env.OPERATOR_TOKEN = 'test-operator-token';
 
 export default defineConfig({
   test: {

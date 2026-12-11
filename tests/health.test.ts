@@ -87,6 +87,8 @@ describe('/health：健康（AC4）', () => {
     expect(Object.keys(response.body).sort()).toEqual(
       ['lockSweeper', 'orderSweeper', 'staleExpiredLocks', 'status'].sort(),
     );
+    // 代理不得复用「降级前」的那份 200。
+    expect(response.headers['cache-control']).toBe('no-store');
   });
 
   it('匿名可读，且 body 不含 holderId / 座位号任何明细', async () => {
@@ -207,6 +209,48 @@ describe('/health 经 createApp 装配（组合根注入缝）', () => {
     expect(response.status).toBe(200);
     expect(response.body.status).toBe('ok');
     expect(response.body.staleExpiredLocks).toBe(0);
+  });
+});
+
+/**
+ * Design Note 9：「stale 计数失败」不伪装成 degraded，也不吞成 ok —— 探针只判「非 200 即坏」，
+ * 500 同样能报警。这两条是判据被冻结为「三个信号」的直接后果，必须有用例钉住，否则
+ * 下一次「顺手把异常转成 503」的改动不会被任何断言拦住。
+ */
+describe('/health：stale 计数失败（不伪装成 degraded，也不吞成 ok）', () => {
+  it('查询抛错 → 500（错误响应），body 不是 ok', async () => {
+    const app = createApp({
+      getLockSweeperStats: () => sweeperStats(),
+      getOrderSweeperStats: () => sweeperStats(),
+      countStaleExpiredLocks: async () => {
+        throw new Error('db down');
+      },
+    });
+
+    const response = await request(app).get('/health');
+
+    expect(response.status).toBeGreaterThanOrEqual(500);
+    expect(response.body?.status).not.toBe('ok');
+    // 落的是统一错误体（不是 health body）：这才是「没伪装成 degraded」的证据。
+    expect(response.body.error?.code).toBe('INTERNAL_ERROR');
+  });
+
+  it('查询不返回（连接池被占满）→ 固定预算到点落 500，探针不挂死', async () => {
+    const app = createApp({
+      getLockSweeperStats: () => sweeperStats(),
+      getOrderSweeperStats: () => sweeperStats(),
+      // 永不 settle：模拟排在别人的长事务后面拿不到连接。
+      countStaleExpiredLocks: () => new Promise<number>(() => undefined),
+    });
+
+    const startedAt = Date.now();
+    const response = await request(app).get('/health');
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(response.status).toBeGreaterThanOrEqual(500);
+    expect(response.body?.status).not.toBe('ok');
+    // 预算 1000ms：留足回包余量，但不该拖到测试自身的 30s 超时。
+    expect(elapsedMs).toBeLessThan(5_000);
   });
 });
 

@@ -32,7 +32,13 @@ export function resolveDatabaseUrl(raw: string | undefined): string {
  *
  * 这里**不生成随机令牌**：那样「忘了配」会表现成「所有运营请求 403」，让配置错误看起来像代码故障。
  * 导入即抛错，文案带可执行命令；令牌本身不进库、不落日志、不进响应体。
+ *
+ * 除「非空」外还要校验**形状**：令牌要原样放进 `X-Operator-Token` 请求头，而 HTTP 头只接受
+ * 可打印 ASCII（`\x21-\x7E`，不含空格）。含 CR/LF、中文、emoji 或过短（<16）的值会让
+ * 「启动成功但运营请求恒 403」—— 那一刻既没有报错也没有线索，比启动失败难查得多。
  */
+const OPERATOR_TOKEN_PATTERN = /^[\x21-\x7E]{16,}$/;
+
 export function resolveOperatorToken(raw: string | undefined): string {
   const token = raw?.trim();
   if (token === undefined || token === '') {
@@ -40,6 +46,15 @@ export function resolveOperatorToken(raw: string | undefined): string {
       'OPERATOR_TOKEN 未配置：请先执行 `cp .env.example .env`（Windows 用 `copy .env.example .env`），' +
         '为 OPERATOR_TOKEN 生成一个令牌（`node -e "console.log(crypto.randomUUID())"`）并填入，' +
         '再重启服务或测试。',
+    );
+  }
+
+  // 长度下限也在正则里（`{16,}`）：两件事同一条判据，避免「改了一处忘了另一处」。
+  if (!OPERATOR_TOKEN_PATTERN.test(token)) {
+    throw new Error(
+      'OPERATOR_TOKEN 形状非法：令牌要能原样放进 HTTP 头 `X-Operator-Token`，' +
+        '因此必须全部是可打印 ASCII（不含空格、换行、中文）且长度不少于 16。' +
+        '请重新生成一个，例如 `node -e "console.log(crypto.randomUUID())"`，再重启服务或测试。',
     );
   }
   return token;

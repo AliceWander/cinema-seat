@@ -63,17 +63,31 @@ const IMPORTS_SHARED_DB_DYNAMIC = /import\s*\(\s*['"][^'"]*\/shared\/db['"]/;
 const IMPORTS_SEAT_OR_ORDER_DOMAIN = /from\s+['"][^'"]*\/(?:seat|order)\//;
 const IMPORTS_SEAT_OR_ORDER_DOMAIN_DYNAMIC = /import\s*\(\s*['"][^'"]*\/(?:seat|order)\//;
 
+/** 单个「带 `type` 前缀」的导入 / 导出说明符（可带 `as` 别名）。 */
+const TYPE_SPECIFIER = String.raw`type\s+[A-Za-z_$][\w$]*(?:\s+as\s+[A-Za-z_$][\w$]*)?\s*,?\s*`;
+
+/** 三种「纯类型」语句的写法；混入值 specifier 的语句不在其中（它仍是运行时依赖）。 */
+const TYPE_ONLY_STATEMENTS = [
+  // `import type { X } from '…'` / `import type X from '…'`（单行、多行都覆盖）
+  /import\s+type\s[\s\S]*?from\s+['"][^'"]+['"];?/g,
+  // `import { type X, type Y as Z } from '…'`：**每个** specifier 都带 `type` 才算纯类型。
+  // `import { type X, f } from '…'` 里 `f` 是值导入，语句必须留着被契约抓到。
+  new RegExp(`import\\s*\\{\\s*(?:${TYPE_SPECIFIER})+\\}\\s*from\\s*['"][^'"]+['"];?`, 'g'),
+  // `export type { X } from '…'`（再导出，编译期同样被擦除）
+  /export\s+type\s[\s\S]*?from\s+['"][^'"]+['"];?/g,
+];
+
 /**
- * 去掉 `import type ... from '...';` 语句后的源码（行数不变，`hits` 的报错行号仍准）。
+ * 去掉纯类型导入 / 再导出语句后的源码（**行数不变**，`hits` 的报错行号仍准）。
  *
  * 为什么需要：3.1 允许运营域**只拿类型**（`ActiveLockRow` / sweeper stats）—— 类型在编译后被擦除，
  * 不构成运行时依赖。而 `from '../seat/lock.queries'` 这行文本与值导入长得一模一样，正则单看
- * `from` 分不出来，所以先按语句把纯类型导入整段抹掉（`[^;]*?` 跨行，单行 / 多行写法都覆盖）。
+ * `from` 分不出来，所以先按语句把纯类型导入整段抹掉。
  */
 function withoutTypeOnlyImports(text: string): string {
-  return text.replace(
-    /import\s+type\s[\s\S]*?from\s+['"][^'"]+['"];?/g,
-    (match) => '\n'.repeat(match.split('\n').length - 1),
+  return TYPE_ONLY_STATEMENTS.reduce(
+    (rest, pattern) => rest.replace(pattern, (match) => '\n'.repeat(match.split('\n').length - 1)),
+    text,
   );
 }
 
@@ -168,5 +182,36 @@ describe('运营域边界（Story 3.1：ops 只读、只靠组合根注入）', 
       found,
       `运营域 import 了座位域 / 订单域的实现（只允许 \`import type\`）：\n${found.join('\n')}`,
     ).toEqual([]);
+  });
+
+  it('纯类型导入的三种写法都不算越界（不制造假红），值导入仍被抓住', () => {
+    const samples = [
+      "import type { ActiveLockRow } from '../seat/lock.queries';",
+      "import type {\n  ActiveLockRow,\n} from '../seat/lock.queries';",
+      "import { type ActiveLockRow } from '../seat/lock.queries';",
+      "import { type ActiveLockRow, type LockSweeperStats as Stats } from '../order/order-sweeper';",
+      "export type { ActiveLockRow } from '../seat/lock.queries';",
+    ];
+
+    for (const sample of samples) {
+      const stripped = withoutTypeOnlyImports(sample);
+      // 行数不变：报错时 `文件:行号` 仍然指得准。
+      expect(stripped.split('\n')).toHaveLength(sample.split('\n').length);
+      expect(hits([{ path: 'src/ops/sample.ts', text: stripped }], IMPORTS_SEAT_OR_ORDER_DOMAIN)).toEqual(
+        [],
+      );
+    }
+
+    // 反向证明这条契约不是「全都放过」：值导入、混入值的语句都必须被扫出来。
+    for (const sample of [
+      "import { listActiveLocks } from '../seat/lock.queries';",
+      "import { type ActiveLockRow, listActiveLocks } from '../seat/lock.queries';",
+      "export { listActiveLocks } from '../seat/lock.queries';",
+    ]) {
+      const stripped = withoutTypeOnlyImports(sample);
+      expect(
+        hits([{ path: 'src/ops/sample.ts', text: stripped }], IMPORTS_SEAT_OR_ORDER_DOMAIN),
+      ).toHaveLength(1);
+    }
   });
 });

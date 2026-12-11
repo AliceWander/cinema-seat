@@ -2,7 +2,7 @@
 title: 'Story 3.1 锁座实时监控（持锁列表 + /health 聚合健康）'
 type: 'feature'
 created: '2026-12-12'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: 'f9e9120'
@@ -223,7 +223,39 @@ context:
 
 **2026-12-12 裁定：不加演示开关。** 与 2.2b「不做演示环境变量」同纪律；测试直接注入假 stats 覆盖三信号，真机演示按「停 sweeper / 手工把 `expires_at` 改到过去」两种既有手段。
 
+## Review Triage Log
+
+> 三层评审（Blind Hunter 12 条 / Edge Case Hunter 8 条 + 1 条附注 / Verification Gap 3 条 + 2 条附注）共 24 条，逐条裁定如下。severity 由本侧复核后自定（评审子代理没有上下文，不采信它给的等级）。
+
+| # | 来源 | 发现 | 裁定 | 依据 / 处置 |
+|---|---|---|---|---|
+| 1 | blind | `/health` 兼任 liveness 与 readiness，判据③的 stale 锁是持久行，编排拿它做 liveness 会陷入重启循环 | low · patch | 真有歧义：文档只说「非 200 即坏」。处置：README 明确它是 **readiness**（存活判据不依赖库内数据），不加 `/livez`（出范围） |
+| 2 | blind + edge#1 | `countStaleExpiredLocks` 无超时预算：连接池占满时探针**挂死**而不是报坏 | medium · patch | 核对：`health.routes.ts:138` 是裸 `await`，Prisma 连接池等待可远超探针间隔。挂死比 500 更糟（探针自己失效）。处置：加固定预算（超时即抛 → 500，不新增判据） |
+| 3 | edge | `/health` 未设 `Cache-Control`，代理可复用降级前的 200 | low · patch | 其余只读接口都设了 `no-store`，探针被缓存等于看不见。处置：补一行 |
+| 4 | blind | `no-store` 写在令牌闸之后，403/500 无该头 | low · patch | 与 #3 同一类不对称，修法是把 `res.set` 提到闸前 |
+| 5 | blind + edge附注 | degraded 每个探针请求打一条 `console.warn`，秒级轮询会灌日志 | low · patch | 核对：`health.routes.ts:149` 无条件 warn。处置：只在**状态切换**时 warn，持续降级不重复刷 |
+| 6 | blind | `skippedTicks` / `maxConcurrentRounds` 不参与判定、文档未说明；列表与 `/health` 两套容差窗口未对齐 | low · patch | 判据被冻结为三个信号，不改；补注释与 README 说明「为什么不用这两个数」「列表是零容差、`/health` 是 2 周期」 |
+| 7 | blind + edge附注 | `vitest.config.ts` 用 `??=`：shell 里 export 过 `OPERATOR_TOKEN` 时，测试不再用固定值，`ops-locks` 与 `config.test.ts` 的字面断言整体转红 | medium · patch | 核对：`??=` 确实保留已存在的 env。处置：改成无条件 `=`（测试恒为固定值），同步改 README:186 那句错话 |
+| 8 | blind | 令牌只校验「非空」，`OPERATOR_TOKEN=1` 也能启动；含 CR/LF 或非 Latin-1 时**永远无法**出现在请求头 | low · patch | 后者是真陷阱（启动成功、请求恒 403 且无线索）。处置：`resolveOperatorToken` 校验「可发送字符 + 最短长度」，文案带生成命令 |
+| 9 | edge | `listActiveLocks` 无 `take` / 无过滤；`total` ≠ 「被占座位数」（已被订单接管的 pending 座位不出现） | low · patch（仅文档部分） | 分页被冻结块明确排除（1.2 评审已裁），不补参数；「`total` 的语义」属文档缺口，写进 README |
+| 10 | blind | 缺 `generatedAt`，无法判断快照有多旧 | false | 列表 body 的字段集由冻结矩阵行 1 钉死；本侧不变更规格（且查询在毫秒级） |
+| 11 | blind | `expired` 无 `isStale`，列表零容差与 `/health` 2 周期窗口未对齐 | false | 两者回答不同问题：列表是「这把锁现在过期没有」（运营要看到即可处置），`/health` 是「回收机制坏没有」（需要容差避免抖动）。不是缺陷 |
+| 12 | blind | 令牌先于取数、DB 失败落 500 两条承诺无测试 | medium · patch | 由 verification-gap 独立提交并已核（见 #20） |
+| 13 | blind | `total: 0` 断言依赖**全库**干净，但只清本场次 | medium · patch | 核对：`ops-locks.test.ts:203` 只 `deleteMany({showId})`。处置：清理范围改为全部未释放锁（套件串行，`fileParallelism: false`） |
+| 14 | blind | `near` 夹具用 `now + 30s`，与 `testTimeout: 30_000` 同量级，满负载串行时有到期风险 | low · patch | 改 120s（与「留足往返余量」的原意一致） |
+| 15 | blind | `web/src/api.ts` 被迫加入观众用不到的 `OPERATOR_UNAUTHORIZED` | false | 冻结块 `Always` 第 7 条明确要求同步进 `API_ERROR_CODES`，`error-code-contract` 双向守；这是规格的代价，不是实现缺陷 |
+| 16 | blind | `AGENTS.md` 未记录 3.1 新增的三条边界规则 | defer | 修法要动 agent-context 文件（`bmad-project-context` 受管块），按纪律不在故事内改 |
+| 17 | edge | `overrides` 显式传 `undefined` 会覆盖默认实现 | false | 没有调用方会那样写（`Partial` 只是类型上的宽松）；「大声失败」在此是可接受行为 |
+| 18 | edge | 首轮即卡死（`running=true` 且 `lastRunAt=null` 永久）永远判 ok | maybe-false · defer | 未经证实：扫描器的回收事务有 500ms 语句级超时，轮不会无限期挂住；批量查询无语句级超时（`deferred-work` 已登记）才可能。要与 #2 的超时预算一起看：探针侧超时后至少能报 500 |
+| 19 | edge | `module-boundary` 的类型擦除只认 `import type X from`，不认 `import { type X }` / `export type`，合法写法会假红 | medium · patch | 核对：`withoutTypeOnlyImports` 正则为 `import\s+type\s…`。3.2 起 ops 会大量使用 `import { type … }`，契约会误报。处置：扩两条正则 |
+| 20 | vgap | 真接线下的 `/health` 200 从未被观察：假 stats 用例全绿，真 `createApp()` 只断言 503 | medium · patch | 已核：`lock-timeout.test.ts` 的就绪闸丢弃了 fetch 结果。处置：就绪后补一条 `/health` 断言（只钉 `running=true`，允许 degraded） |
+| 21 | vgap | `/health` 的「DB 失败 → 500、不伪装成 503」无测试 | medium · patch | 已核：`health.test.ts` 无抛错用例。处置：注入 throwing 的 `countStaleExpiredLocks`，断言非 2xx 且不是 `ok` |
+| 22 | vgap | 「未授权时一次 DB 都不碰」无测试 | medium · patch | 已核：`ops-locks.test.ts` 用模块级 `createApp()`，无法观察取数。处置：`createApp({ listActiveLocks: spy })`，403 时 0 次、带对令牌恰 1 次 |
+| 23 | vgap附注 | degraded 每拍 warn 灌日志（与 #5 同根因） | 并入 #5 | 同一缺陷，不重复处置 |
+| 24 | vgap附注 | `vitest.config` 的 `??=` 会被外部 export 影响（与 #7 同根因） | 并入 #7 | 同上 |
+
 ## 已知限制（实现时登记进 `deferred-work.md`）
+
 
 - 扫描器整轮查询抛错时，`lock-sweeper.ts` 的 `finally` 仍会刷新 `lastRunAt` 与 `rounds`，于是「每拍都失败」的 sweeper 在 `/health` 里表现为 `running=true` 且 `lastRunAt` 新鲜 —— 判据①②都看不见它。冻结块禁止改 sweeper 内部（`Never` 第二条），故本故事不修。
 - `/health` 的 DB 查询失败落 500（Design Note 9），不是 503；探针能判坏，但 500 与 503 的语义混用值得在 3.3 一并理顺。

@@ -191,6 +191,22 @@
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-1-lock-monitoring.md`
   status: open（3.3 对账告警时一并处理）
-  summary: `/health` 里 `countStaleExpiredLocks` 的 DB 查询失败落 **500**（`serializeError` 的兜底），不是 503 degraded —— 探针能判坏（「非 200 即坏」），但 500 与 503 的语义在本接口混用。
+  summary: `/health` 里 `countStaleExpiredLocks` 的查询失败（含超过 1s 预算被取消）落 **500**（`serializeError` 的兜底），不是 503 degraded —— 探针能判坏（「非 200 即坏」），但 500 与 503 的语义在本接口混用。
   evidence: 冻结块把 degraded 的判据限死在三个可观测信号，吞错转 503 属于越界（Design Note 9 的裁定）。副作用是每拍都会打一条 `[api] 未预期错误`，日志噪音在库故障期间会持续放大。理顺方式有两条（需人方裁定）：① 允许「查询失败」成为第四个判据并映射成 503；② 保持 500，但在探针文档里写明「500 与 503 都算不健康，503 才代表『进程活着但任务没在干活』」。
 
+## Deferred from: 3.1 评审（2026-12-12，三层 24 条）
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-1-lock-monitoring.md`（Review Triage Log #16）
+  status: open
+  summary: `AGENTS.md` 没有记录 3.1 引入的三条新边界（`src/ops/` 只读、只靠组合根注入；观众路由不 import ops；运营令牌与 `X-Client-Id` 是两套身份）。
+  evidence: 边界已经由 `tests/module-boundary.test.ts` 的三条契约钉住，但 agent 上下文里的「Where things are / Conventions」仍只写到四个子域中的三个，下一个故事（3.2）的 agent 读 `AGENTS.md` 时看不到 ops 的规则。修法要动 `bmad-project-context` 的受管块，按纪律不在故事内改；下次刷新 context 时一并补。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-1-lock-monitoring.md`（Review Triage Log #18）
+  status: open（maybe-false，未证实）
+  summary: 「首轮即卡死」的扫描器会让 `/health` 永久判 ok：`running=true` 且 `lastRunAt` 一直是 `null` 时，三个判据都不命中。
+  evidence: 3.1 有意不把 `lastRunAt === null` 当第四个信号（冻结块只认三个），代价就是这个窗口。能否发生取决于「首轮会不会永久挂住」：回收事务有 500ms 语句级超时，但扫描器的两处**批量查询**没有（见本文件上方 1.3 第 1 轮评审 #14 那条），连接池占满 + 无超时时理论上成立。3.1 补了探针侧的查询超时（超时 → 500），所以真发生时至少不再挂死、探针能报坏；但「绿灯」这一形态本身仍未被证实或否定。要证实需要：占满连接池并让首轮批量查询永挂，观察 `/health` 是否持续 200。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-1-lock-monitoring.md`（Review Triage Log #9/#6 的文档部分已修，此处留接口语义）
+  status: open（3.3 对账时一并回答）
+  summary: 持锁列表的 `total` 是「未释放的锁数」而非「被占座位数」——已被订单接管的 pending 座位不在其中，运营若按 `total` 判断占用率会偏低。
+  evidence: 列表的取数条件是 `released_at IS NULL`（与回收扫描器一致），而 2.1 的接管会把 `released_at` 置位、座位仍 `locked`。README 已写明这层差异（3.1 评审 #9），但没有「当前占用视图」这个接口；3.3 的对账要同时读座位状态与订单，是回答它的合适位置。
