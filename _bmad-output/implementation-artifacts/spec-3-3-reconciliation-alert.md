@@ -2,7 +2,7 @@
 title: 'Story 3.3 超卖告警与对账（座位 ↔ 锁 ↔ 订单 ↔ 票）'
 type: 'feature'
 created: '2026-12-12'
-status: 'draft'
+status: 'ready-for-dev' # 冻结块 2026-12-12 人方批准（四处裁定全按推荐）；批准后停，待新会话从实现接起
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: '5ae01a3'
