@@ -50,9 +50,9 @@
 以下为 1.4 合并后新登记的遗留。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-1-2-seat-lock-mutex.md`（第 1 轮评审 #69）
-  status: open
+  status: resolved（Story 1.4b，写请求序号）
   summary: 旧场次 POST 的 `finally { setLockingSeatId(null) }` 会清掉新场次的在途锁标记；当时写的是「建议并入 1.4」，但 1.4 没有修它。
-  evidence: #69 的修复需要给 `web/src/App.tsx` 加请求序号守卫。1.4 的需求原文（`claims-Y.md`）限定「只做后端接口和测试，前端界面这次不动」，所以合并进来的 1.4 没有触碰 `web/src/App.tsx`（只给 `api.ts` 的错误码表加了一行）。这条此前没有登记在本文件里，合并时补登；界面接入取消按钮或重构 `App.tsx` 锁座状态时一并处理。
+  evidence: #69 的修复需要给 `web/src/App.tsx` 加请求序号守卫。1.4 的需求原文（`claims-Y.md`）限定「只做后端接口和测试，前端界面这次不动」，所以合并进来的 1.4 没有触碰 `web/src/App.tsx`（只给 `api.ts` 的错误码表加了一行）。**1.4b 已修**：`writeSeq` + `pendingWriteRef`，`finally` 按「本次写请求序号是否仍是当前序号」收尾，而不是比对场次 id —— 只比场次会被 A→B→A 骗过（旧请求回来时场次 id 又对上了）。`beginSeatWrite` 读 ref 而非 state，同一 tick 的两次点击也只会放行一次。用例见 `tests/app-lock.dom.test.tsx` 的「#69 旧场次的写请求收尾，不清掉新场次的在途标记」。
 
 - source_spec: `decision-log.md` D-027 / `_bmad-output/implementation-artifacts/epic-1-context.md`
   status: open（实验结束后的重构，技术债）
@@ -83,11 +83,11 @@
 > 来源：Story 1.5 实现与单轮评审（盲审 + 边界），`spec-1-5-lock-limit.md` 的 `## Review Findings`。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-1-5-lock-limit.md`
-  status: open（建议并入 1.4 的界面接入）
+  status: resolved（Story 1.4b 的界面接入）
   summary: 限购与取消界面的死结：达到 4 把上限后，错误码文案只能写「等待到期」，因为选座页没有取消按钮，观众没有别的出路。
-  evidence: 1.4 的需求范围限定「只做后端接口」，`DELETE .../lock` 至今只能 curl 调用（README 已注明）。1.5 的错误文案因此从「先取消其中一把」改成「等待已锁定座位到期后再选」—— 后者是唯一可执行的路径，但体验很差（最长等 120s）。真正修法是在 `SeatMap` 给「本人已锁」的座位加取消按钮。这需要先解决「怎么知道哪些座位是本人锁的」：座位图 DTO 现在不返回 `holderId`（1.1 定的形状），要在 1.2 的 DTO 契约上新增字段或另开「我的锁」查询，属跨故事改动，不在 1.5 内。
+  evidence: 1.4 的需求范围限定「只做后端接口」，`DELETE .../lock` 当时只能 curl 调用（README 已注明）。1.5 的错误文案因此从「先取消其中一把」改成「等待已锁定座位到期后再选」—— 后者是唯一可执行的路径，但体验很差（最长等 120s）。**1.4b 已消除**：座位图 DTO 新增 `mine: boolean`（服务端按 `X-Client-Id` + 未释放且未到期比对，不暴露 `holderId`），`SeatMap` 把自己的 locked 座位变成取消入口，点一下即发 DELETE 并立即回到 `available`。限购文案也随之改回可执行动作：「最多同时锁定 4 个座位，请先释放一个已锁的座位」。`tests/seat-map.test.ts` 覆盖「本人有效锁 / 已释放 / 跨场次」三种来源，`tests/app-lock.dom.test.tsx` 覆盖点击 → DELETE → 回可选的完整路径。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-1-5-lock-limit.md`
   status: open（口径已声明，不修）
   summary: 限购可被清除 `localStorage` 或换浏览器绕过，因为 `holderId` 就是客户端自报的 `X-Client-Id`。
-  evidence: 1.2 已明确「不防伪造」，1.5 的 AC 只承诺「同一浏览器」口径。这不是实现缺陷，是身份强度决定的边界；要真正防囤锁必须引入登录或服务端会话（1.2 已作为备选否决）。演示与答辩时按「同一浏览器」表述，不要声称「防黄牛」。
+  evidence: 1.2 已明确「不防伪造」，1.5 的 AC 只承诺「同一浏览器」口径。这不是实现缺陷，是身份强度决定的边界；要真正防囤锁必须引入登录或服务端会话（1.2 已作为备选否决）。1.4b 补了「同一浏览器多标签页共享一个 `clientId`」（`storage` 事件收敛），消除了「两标签页各算一个 holder、名额翻倍」，但**清 localStorage 仍会得到新身份**。演示与答辩时按「同一浏览器、不防清库」表述，不要声称「防黄牛」。

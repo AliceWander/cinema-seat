@@ -21,7 +21,7 @@
 | 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
 | 方案 · 项目上下文 | ✅ 完成 | `AGENTS.md`：12 条实现规则（交付前改名为 `project-context.md`） |
 | 方案 · 冲刺规划 | ✅ 完成 | `sprint-status.yaml`：14 条故事全部 `backlog`（过程证据起点） |
-| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收、1.4 主动取消、1.5 持锁上限（12 文件 / 138 项测试全绿，含 N=100 并发、8 并发限购、P95、1s 回收周期与进程关停顺序） |
+| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收、1.4 主动取消 + 1.4b 界面接入、1.5 持锁上限（12 文件 / 161 项测试全绿，含 N=100 并发、8 并发限购、P95、1s 回收周期与进程关停顺序） |
 | 实验 A · 规划深度对照 | ✅ 完成 | X = Story 1.3（完整规划），Y = Story 1.4（仅口述需求，封存于 `experiment/baseline-Y`）；记录见 `_bmad-output/experiments/experiment-A/`。实验结束后 Y 的实现原样合入 main（`3be13ea`） |
 | 复盘与交付 | 🟡 进行中 | `retrospective.md`：度量表 + 实验 A 结论（难度相当性实测不成立） |
 
@@ -38,7 +38,7 @@
 - 模型：DeepSeek-V4.1-Flash（全部会话与子代理同模型，未切换）
 
 **使用范围**
-- 全部规划产物（brief、PRD、架构脊柱、epics、`AGENTS.md`、`sprint-status.yaml`）由工作流生成、人方逐条审阅与改写；否决与实质修改记在 `decision-log.md`（42 条中 29 条属否决/实质修改）。
+- 全部规划产物（brief、PRD、架构脊柱、epics、`AGENTS.md`、`sprint-status.yaml`）由工作流生成、人方逐条审阅与改写；否决与实质修改记在 `decision-log.md`（46 条中 17 条属否决/实质修改）。
 - 实现：Story 1.1–1.3 的代码与测试由实现子代理写出，人方逐条裁定评审发现（每故事三轮、每轮 3–4 路并行评审）。
 - 实验 A 的对照组（Story 1.4）由**仅收到一段口述需求**的独立子代理在 `experiment/baseline-Y` 分支实现并封存，条件与结论见 `_bmad-output/experiments/experiment-A/record.md`（含混杂因素登记）。实验结束后该实现**原样合并**进 main（`3be13ea`），合并时只补文档、不改封存分支上的代码。
 - 未由 AI 代做的部分：选题、范围取舍、四条 ADR 的最终选择、全部否决判定、实验设计。
@@ -73,19 +73,25 @@ npm run dev
 - 健康检查：`curl -s -o /dev/null -w "%{http_code}" localhost:3000/health` → `200`
 - 选座页：<http://localhost:5173>（`/api` 由 Vite 代理到 Express）
 - 只读接口：`GET /api/shows`、`GET /api/shows/:showId/seats`
+  - 座位图的 `X-Client-Id` 是**可选头**：带上时每个座位多一个 `mine: boolean`（「这把有效锁是不是你的」，取消入口的唯一依据）；缺头或头格式非法一律按匿名处理、`mine` 全 false、**仍返回 200**（不 400，1.1 的公开读契约不变）
+  - 座位图响应带 `Cache-Control: no-store`：`mine` 随身份变化，共享缓存不能把一个人的视图发给另一个人
 - 锁座接口：`POST /api/shows/:showId/seats/:seatId/lock`，需带头 `X-Client-Id`（8–64 位 `[A-Za-z0-9_-]`）
   - 成功 201；座位非可选 409（`SEAT_NOT_AVAILABLE`）；座位不在该场次 404（`SEAT_NOT_FOUND`）
   - 400（`INVALID_ARGUMENT`）：缺 `X-Client-Id`、头形状非法（长度不在 8–64 或含其它字符）、`showId`/`seatId` 不是正整数 —— 这些请求都不触达数据库
   - 持锁上限（Story 1.5，FR-5）：同一 `X-Client-Id` 同时最多 **4** 把有效锁（未取消 **且** 未到期），第 5 个返回 409 `LOCK_LIMIT_EXCEEDED`（文案「最多同时锁定 4 个座位…」）。已取消、已到期但尚未被扫描器回收的锁都不占名额；上限按 holder 隔离，与他人无关；并发 8 个座位抢同一 holder 也恰 4 个 201、4 个 409
 - 取消锁接口（Story 1.4）：`DELETE /api/shows/:showId/seats/:seatId/lock`，与锁座同一个头 `X-Client-Id`，400 的三种情况与锁座同序同口径
   - 成功 200，座位立即回到 `available`，他人可以马上再锁；已到期但尚未被扫描器回收的本人锁同样可以取消
-  - 解他人的锁 403（`NOT_LOCK_HOLDER`）；没有本人有效锁可取消 409（`SEAT_NOT_AVAILABLE`，重复取消也是 409，不做幂等）；并发冲突（死锁 / 事务超时）409，可重试
-  - **界面尚未接入**：选座页目前没有取消按钮，只能用 `curl -X DELETE -H "X-Client-Id: <锁座时用的值>" ...` 调用
+  - 解他人的锁 403（`NOT_LOCK_HOLDER`）；没有本人有效锁可取消 409（`SEAT_NOT_AVAILABLE`，重复取消也是 409，不做幂等）；死锁 / 事务超时等并发冲突同为 409，但错误码是 `CONCURRENT_CONFLICT`（可重试，与「没得取消」区分）
+  - 界面入口（Story 1.4b）：自己锁的座位在座位图上显示为实线 + 底部蓝色角标，`title` / `aria-label` 为「点此释放」；点一下即发 DELETE，成功后座位立刻回到可选，他人下一拍轮询（约 1s）即可锁座。座位图摘要显示「你已锁 N 把」。
 - 独立启动：`npm run dev:api` / `npm run dev:web`；测试 `npm test`（需库可达，缺失表时自动补迁移）；类型检查 `npm run typecheck`
 
 `DATABASE_URL` 没有默认值：缺失或空白时，服务与测试都在导入阶段直接失败，并提示执行 `cp .env.example .env`（`.env` 不入库）。唯一宽容的点是 `prisma generate` —— `postinstall` 早于 `cp .env`，而生成不需要真库；`migrate` / `db seed` 仍会自己要求真实连接串（这条不对称是有意的，见 `prisma.config.ts`）。数据库不可达时接口直接失败，不使用 mock/SQLite 顶替。
 
-当前故事（1.1–1.5）已能点选可选座位锁座：成功后座位乐观置灰、409 `SEAT_NOT_AVAILABLE` 显示「已被选择」、409 `LOCK_LIMIT_EXCEEDED` 显示「你已锁定 4 个座位，请等待到期后再选」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。同一 `clientId` 同时最多 4 把有效锁（FR-5，`config.maxLocksPerHolder`）；名额只按「未取消且未到期」计数，且由事务级 advisory 锁按 holder 串行化，并发下不会超发。锁 TTL=120s，到期后由进程内 1s 周期扫描器自动回收（`src/seat/lock-sweeper.ts`，ADR-2）：座位回到 `available`、账本置 `released_at`；座位已售或本就空闲时只清账本、不改座位状态。身份是前端 `localStorage` 的 `clientId`，不防伪造，1.5 的限购口径为「同一浏览器」。主动取消（1.4）只有后端接口，界面尚未接入 —— 也就是说，达到 4 把上限时观众唯一可执行的动作是等待到期。
+当前故事（1.1–1.5 + 1.4b）已能点选可选座位锁座：成功后座位立即置灰、409 `SEAT_NOT_AVAILABLE` 显示「已被选择」、409 `LOCK_LIMIT_EXCEEDED` 显示「你已锁定 4 个座位」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。同一 `clientId` 同时最多 4 把有效锁（FR-5，`config.maxLocksPerHolder`）；名额只按「未取消且未到期」计数，且由事务级 advisory 锁按 holder 串行化，并发下不会超发。锁 TTL=120s，到期后由进程内 1s 周期扫描器自动回收（`src/seat/lock-sweeper.ts`，ADR-2）：座位回到 `available`、账本置 `released_at`；座位已售或本就空闲时只清账本、不改座位状态。
+
+**取消入口（1.4b）**：自己锁的座位可直接点开（实线 + 蓝色角标），释放后座位立刻可选，不必等到期 —— 这是达到 4 把上限后除「等」之外的第二条出路。服务端按 `X-Client-Id` 算 `mine`，判定条件与限购的「有效锁」完全一致（未释放 **且** 未到期），所以「到期但扫描器还没回收」的锁不会显示为可释放。
+
+**身份口径（如实声明）**：身份是前端 `localStorage` 的 `clientId`，随 `X-Client-Id` 上送，**不防伪造**。1.5 的限购口径是「同一浏览器」，含义有两条边界：① 同一浏览器的多个标签页通过 `storage` 事件收敛到同一个 `clientId`，名额不会按标签页翻倍；② 手动清掉 `localStorage` 会得到新身份、重新获得 4 个名额。**本系统不防黄牛，也不防清库绕过**；要真正防伪造需登录/会话，不在当前范围。`storage` 收敛的极限是两个标签页在同一 tick 内首载且都已完成写入时可能短暂并存两个 id，承诺是「收敛」而非「绝不并发」。
 
 **手工释放被锁的座位**（演示自救；正常情况下 1.3 的扫描器已自动处理）：锁表只是账本、座位状态才是真相，两步都要写。先查要放的锁：
 
@@ -147,6 +153,7 @@ cinema-seat/
 │   │   ├── spec-1-1-seat-map-display.md ✅ Story 1.1 规格
 │   │   ├── spec-1-2-seat-lock-mutex.md  ✅ Story 1.2 规格（含评审三轮发现与决策）
 │   │   ├── spec-1-3-lock-timeout-release.md ✅ Story 1.3 规格（到期回收，实验 A · X 组）
+│   │   ├── spec-1-4-cancel-ui.md    ✅ Story 1.4b 规格（取消的界面接入：`mine` 字段 + 取消入口）
 │   │   ├── spec-1-5-lock-limit.md   ✅ Story 1.5 规格（持锁上限，单轮评审）
 │   │   └── deferred-work.md         ✅ 已确认但不在当前故事范围内的事项
 │   └── experiments/experiment-A/    ✅ 实验 A：protocol.md（实验前写定）+ record.md（实测与结论）+ claims-Y.md
@@ -170,17 +177,17 @@ cinema-seat/
 │   ├── global-setup.ts      ✅ 真实库探测 + 缺失表（seat/show/lock）时补迁移（禁止 mock/SQLite 顶替）
 │   ├── config.test.ts       ✅ DATABASE_URL 运行时严格 + TTL=120 / 扫描周期=1s / 每人限购=4 钉值（ADR-2）
 │   ├── error-code-contract.test.ts ✅ web 与后端错误码键集双向相等（禁止手抄漂移）
-│   ├── seat-map.test.ts     ✅ 座位图接口与边界（supertest + Vitest）
+│   ├── seat-map.test.ts     ✅ 座位图接口与边界 + `mine` 的三种来源（本人有效锁 / 已释放 / 跨场次）与 `no-store`
 │   ├── lock.test.ts         ✅ 锁座 I/O 矩阵 + 非法跃迁 + 偏索引兜底 + P95
 │   ├── cancel-lock.test.ts  ✅ 取消锁 I/O 矩阵 + 归属 403/409 判定顺序 + 取消与锁座并发交错（Story 1.4）
 │   ├── lock-limit.test.ts   ✅ 持锁上限 I/O 矩阵（4 把成功 / 第 5 个 409 / 8 并发恰 4 成功）+ 按人计数偏索引形状（Story 1.5）
 │   ├── concurrency/lock-mutex.test.ts ✅ N=100 并发抢同座（NFR-1）
 │   ├── concurrency/lock-timeout.test.ts ✅ 到期回收 I/O 矩阵 + 1s 周期时效 + 重入保护（NFR-2）
 │   ├── seat-map.dom.test.tsx ✅ 三态 class 互斥与 CSS 契约（jsdom）
-│   ├── app-lock.dom.test.tsx ✅ 轮询可见性、锁座反馈、后台失败不弹错误条（jsdom）
-│   ├── client-id.test.ts    ✅ 前端 clientId 与后端校验形状同源
+│   ├── app-lock.dom.test.tsx ✅ 轮询可见性、锁座/取消反馈、写操作在途闸、后台失败不弹错误条（jsdom）
+│   ├── client-id.test.ts    ✅ 前端 clientId 与后端校验形状同源 + 跨标签页 `storage` 收敛
 │   └── seat-contract.test.ts ✅ 座位状态枚举契约（后端 enum ↔ web 类型 ↔ CSS）
-├── decision-log.md          ✅ 人机决策日志（42 条，其中 29 条否决/实质修改）
+├── decision-log.md          ✅ 人机决策日志（46 条，其中 17 条否决/实质修改）
 ├── retrospective.md         ✅ 复盘报告（度量表 + 实验 A 结论）
 └── docs/                    ⬜ 待建：ai-sessions/ 存放各工作流会话记录
 ```

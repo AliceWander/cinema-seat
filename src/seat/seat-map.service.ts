@@ -14,6 +14,11 @@ export interface SeatView {
   rowLabel: string;
   colLabel: string;
   status: SeatStatus;
+  /**
+   * 这把有效锁是不是当前 `X-Client-Id` 的（取消入口的唯一依据）。
+   * 只回答「是不是你的」，不暴露 holderId；匿名请求全 false。
+   */
+  mine: boolean;
 }
 
 export interface SeatMapView {
@@ -25,7 +30,10 @@ export interface SeatMapView {
  * 座位图排序：先排号（A→H），再按座号数值（1→12）。
  * colLabel 是字符串，直接按字典序会得到 1,10,11,12,2…，所以转数值比较。
  */
-function compareSeats(a: SeatView, b: SeatView): number {
+function compareSeats(
+  a: Pick<SeatView, 'rowLabel' | 'colLabel'>,
+  b: Pick<SeatView, 'rowLabel' | 'colLabel'>,
+): number {
   if (a.rowLabel !== b.rowLabel) return a.rowLabel < b.rowLabel ? -1 : 1;
   const delta = Number(a.colLabel) - Number(b.colLabel);
   if (Number.isFinite(delta) && delta !== 0) return delta;
@@ -52,8 +60,14 @@ export async function listShows(): Promise<{ shows: ShowSummary[] }> {
 /**
  * 座位图：单次聚合查询（findUnique + include）返回整场座位，禁止逐座位查询（N+1）。
  * 状态直接取 seat.status，不用锁/票记录反推（ADR-3）。
+ *
+ * `mine` 的唯一来源是服务端：带 holderId 时**再**发一条按 holder 的查询（`select seatId`，
+ * 走 `lock_holder_active_idx`），判定条件与 1.5 的「有效锁」完全一致 ——
+ * `holder_id = ?` **且** `released_at IS NULL` **且** `expires_at > 应用时钟`。
+ * 不允许前端用「本地记录过的 seatId 集合」推断：刷新即丢、跨标签页不一致、到期不自知。
+ * 有头时固定两条 SQL（不随座位数增长），匿名时仍只有原来那一条。
  */
-export async function getSeatMap(showId: number): Promise<SeatMapView> {
+export async function getSeatMap(showId: number, holderId: string | null): Promise<SeatMapView> {
   const show = await prisma.show.findUnique({
     where: { id: showId },
     select: {
@@ -69,6 +83,10 @@ export async function getSeatMap(showId: number): Promise<SeatMapView> {
 
   if (show === null) throw showNotFound(showId);
 
+  // 与 lockSeat 的计数、扫描器用同一个应用时钟（ADR-2）：到期但尚未回收的锁不算有效锁，
+  // 界面因此不提供取消入口（点下去只会拿到 409）。
+  const mineSeatIds = await findMineSeatIds(showId, holderId);
+
   return {
     show: {
       id: show.id,
@@ -76,6 +94,20 @@ export async function getSeatMap(showId: number): Promise<SeatMapView> {
       screen: show.screen,
       startsAt: show.startsAt.toISOString(),
     },
-    seats: [...show.seats].sort(compareSeats),
+    seats: [...show.seats]
+      .sort(compareSeats)
+      .map((seat) => ({ ...seat, mine: mineSeatIds.has(seat.id) })),
   };
+}
+
+/** 当前 holder 在该场次的有效锁座位集合；匿名（null）直接空集，不查库。 */
+async function findMineSeatIds(showId: number, holderId: string | null): Promise<Set<number>> {
+  if (holderId === null) return new Set();
+
+  const locks = await prisma.lock.findMany({
+    where: { holderId, showId, releasedAt: null, expiresAt: { gt: new Date() } },
+    select: { seatId: true },
+  });
+
+  return new Set(locks.map((lock) => lock.seatId));
 }

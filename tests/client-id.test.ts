@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { Request } from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getClientId, resetClientIdCache } from '../web/src/client-id';
+import { getClientId, CLIENT_ID_STORAGE_KEY, resetClientIdCache } from '../web/src/client-id';
 import { requireClientId } from '../src/shared/identity';
 
 /**
@@ -95,5 +95,63 @@ describe('web/src/client-id', () => {
     expect(id).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
     expect(id).toMatch(/^c[0-9a-z]+-[0-9a-z]+$/); // 兜底格式：时间戳 + 随机串
     expect(() => requireClientId(fakeRequest(id))).not.toThrow();
+  });
+});
+
+/** 另一个标签页写存储时，浏览器给本页派发 `storage` 事件（jsdom 不自动派发，这里手动模拟）。 */
+function fireStorage(key: string, newValue: string | null): void {
+  globalThis.window.dispatchEvent(new StorageEvent('storage', { key, newValue }));
+}
+
+describe('web/src/client-id 跨标签页收敛（storage 事件）', () => {
+  beforeEach(() => {
+    globalThis.localStorage.clear();
+    resetClientIdCache();
+    vi.restoreAllMocks();
+  });
+
+  it('另一个标签页改写 id 后，本页内存里的 id 跟上（后写者胜、双方收敛）', () => {
+    const first = getClientId();
+    const otherTabId = 'other-tab-client-0002';
+
+    // 模拟另一标签页：先写存储，再由浏览器派发 storage 事件。
+    globalThis.localStorage.setItem(CLIENT_ID_STORAGE_KEY, otherTabId);
+    fireStorage(CLIENT_ID_STORAGE_KEY, otherTabId);
+
+    expect(first).not.toBe(otherTabId);
+    expect(getClientId()).toBe(otherTabId);
+    // 采纳的是后端接受得了的形状，且进程内稳定在它上面。
+    expect(() => requireClientId(fakeRequest(getClientId()))).not.toThrow();
+  });
+
+  it('新值形状非法时不采纳（继续用当前合法 id）', () => {
+    const first = getClientId();
+
+    for (const bad of ['bad value', 'short', '', null]) {
+      fireStorage(CLIENT_ID_STORAGE_KEY, bad);
+      expect(getClientId()).toBe(first);
+    }
+  });
+
+  it('另一标签页 clear() 派发的 storage(newValue=null) 不采纳，本页 id 不变', () => {
+    const first = getClientId();
+
+    // 对方清空存储 → 浏览器给本页派发一条 newValue=null 的 storage 事件。
+    globalThis.localStorage.clear();
+    fireStorage(CLIENT_ID_STORAGE_KEY, null);
+
+    // 本页仍持有合法 id：继续用它（对方随后会重新生成并写入，届时再收敛）。
+    expect(getClientId()).toBe(first);
+    expect(() => requireClientId(fakeRequest(getClientId()))).not.toThrow();
+  });
+
+  it('其它 key 的 storage 事件不影响身份', () => {
+    const first = getClientId();
+    const otherTabId = 'other-tab-client-0003';
+
+    // 同一份存储里别的键被改写：本页只关心自己的 key。
+    fireStorage('cinema-seat.something-else', otherTabId);
+
+    expect(getClientId()).toBe(first);
   });
 });

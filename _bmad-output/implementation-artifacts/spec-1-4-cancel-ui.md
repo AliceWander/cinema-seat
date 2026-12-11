@@ -2,7 +2,7 @@
 title: 'Story 1.4b 取消锁的界面接入（解「达上限只能等到期」死结）'
 type: 'feature'
 created: '2026-12-11'
-status: 'in-progress'
+status: 'done'
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: 'd855029'
@@ -69,20 +69,21 @@ context:
 
 ## Tasks & Acceptance
 
-- [ ] `src/shared/identity.ts` -- `optionalClientId(req): string | null`：缺头 / 形状非法返回 null -- FR-2 / 1.1 契约
-- [ ] `src/seat/seat-map.service.ts` -- `SeatView.mine`；`getSeatMap(showId, holderId | null)`，有 holder 时一条 `lock.findMany` 取 `seatId` 集合 -- FR-4 / NFR-3
-- [ ] `src/seat/seat-map.routes.ts` -- 传 `optionalClientId(req)` -- FR-4
-- [ ] `web/src/types.ts` -- `SeatView.mine: boolean` -- 契约
-- [ ] `web/src/api.ts` -- `fetchSeatMap(showId, clientId, signal)` 带 `X-Client-Id`；新增 `cancelLock(showId, seatId, clientId)` -- FR-4
-- [ ] `web/src/SeatMap.tsx` -- `mine` 的 `locked` 座位可点（触发 `onCancel`）；`is-mine` 类与 aria-label；summary 加「你已锁 N 把」 -- FR-4
-- [ ] `web/src/seat-map.css` -- `.seat.is-mine` 视觉标识（不新增 `seat--*` 状态类，状态 class 仍恰一个） -- 契约
-- [ ] `web/src/client-id.ts` -- `storage` 事件收敛（形状校验后采纳） -- 1.5 遗留
-- [ ] `web/src/App.tsx` -- `handleCancelSeat`、写操作统一在途标记、取消错误分支、footer 文案、#69 场次守卫 -- FR-4
-- [ ] `tests/seat-map.test.ts` -- 带头出 `mine`、无头全 false、非法头全 false 且 200、已到期不算 mine -- FR-4
-- [ ] `tests/app-lock.dom.test.tsx` -- 点自己座位发 DELETE 且带 `X-Client-Id`、成功回 `available`、403/409 文案、旧场次结果丢弃 -- FR-4
-- [ ] `tests/client-id.test.ts` -- `storage` 事件后 `getClientId()` 采纳新值；非法新值不采纳 -- 1.5 遗留
-- [ ] `tests/seat-map.dom.test.tsx` -- fixture 补 `mine`；断言 `mine` 的 locked 座位可点、他人 locked 不可点 -- FR-4
-- [ ] `README.md` -- 取消段去掉「界面尚未接入」，接口清单补 GET 的可选头与 `mine` -- 交付要求
+- [x] `src/shared/identity.ts` -- `optionalClientId(req): string | null`：缺头 / 形状非法返回 null -- FR-2 / 1.1 契约
+- [x] `src/seat/seat-map.service.ts` -- `SeatView.mine`；`getSeatMap(showId, holderId | null)`，有 holder 时一条 `lock.findMany` 取 `seatId` 集合 -- FR-4 / NFR-3
+- [x] `src/seat/seat-map.routes.ts` -- 传 `optionalClientId(req)` -- FR-4
+- [x] `web/src/types.ts` -- `SeatView.mine: boolean` -- 契约
+- [x] `web/src/api.ts` -- `fetchSeatMap(showId, clientId, signal)` 带 `X-Client-Id`；新增 `cancelLock(showId, seatId, clientId)` -- FR-4
+- [x] `web/src/SeatMap.tsx` -- `mine` 的 `locked` 座位可点（触发 `onCancel`）；`is-mine` 类与 aria-label；summary 加「你已锁 N 把」 -- FR-4
+- [x] `web/src/seat-map.css` -- `.seat.is-mine` 视觉标识（不新增 `seat--*` 状态类，状态 class 仍恰一个） -- 契约
+- [x] `web/src/client-id.ts` -- `storage` 事件收敛（形状校验后采纳） -- 1.5 遗留
+- [x] `web/src/App.tsx` -- `handleCancelSeat`、写操作统一在途标记、取消错误分支、footer 文案、#69 场次守卫 -- FR-4
+- [x] `tests/seat-map.test.ts` -- 带头出 `mine`、无头全 false、非法头全 false 且 200、已到期不算 mine -- FR-4
+- [x] `tests/app-lock.dom.test.tsx` -- 点自己座位发 DELETE 且带 `X-Client-Id`、成功回 `available`、403/409 文案、旧场次结果丢弃 -- FR-4
+- [x] `tests/client-id.test.ts` -- `storage` 事件后 `getClientId()` 采纳新值；非法新值不采纳 -- 1.5 遗留
+- [x] `tests/seat-map.dom.test.tsx` -- fixture 补 `mine`；断言 `mine` 的 locked 座位可点、他人 locked 不可点 -- FR-4
+- [x] `src/shared/errors.ts` + `web/src/api.ts` -- 新增 `CONCURRENT_CONFLICT`(409)，让「并发冲突」与「没得取消」分码（评审补入） -- FR-4
+- [x] `README.md` -- 取消段去掉「界面尚未接入」，接口清单补 GET 的可选头与 `mine` -- 交付要求
 
 **AC 兑现方式：** epics 的 1.4 AC（「取消后座位立即可被他人锁座 / 解他人锁 403」）后端已由 `tests/cancel-lock.test.ts` 27 例钉住。本故事补的是**可达性**：一条 DOM 用例证明「点自己锁的座位 → 发出 DELETE → 座位回到可选」，一条接口用例证明「GET 带本人头时该座位 `mine=true`」。
 
@@ -118,8 +119,63 @@ context:
 
 ## Review Findings
 
-（单轮 2 路：盲审 + 边界，按实验 A 结论跳过验收审计）
+单轮 2 路（盲审 14 条 / 边界 6 条，重叠 4 条，合计 18 条唯一发现）。按实验 A 结论跳过第三路验收审计。
+
+1. `README.md` 仍写「界面尚未接入／没有取消按钮」，且未记 GET 可选头与 `mine`、未声明「清 localStorage 可绕过限购」。
+2. `SeatMap` 不传 `onCancel` 时，`mine` 的 locked 座位仍 `disabled=false`、aria 写「点此释放」，点击却无动作 —— 与 prop 注释「不传则只读」相反。
+3. 缺「`mine:true` 且不传 `onCancel`」的用例，正是第 2 条的漏网处。
+4. 座位图响应随 `X-Client-Id` 变化却无缓存指令，共享缓存可能把 A 的 `mine` 发给匿名者。
+5. `is-mine` 只由 `seat.mine` 决定、未限 `locked`：`mine` + `available/sold` 会拿到手型光标与蓝条；CSS 权重还盖掉了 disabled 的 `not-allowed`。
+6. 旧场次写请求的 `finally` 只比场次 id，A→B→A 时会清掉新写请求的在途标记。
+7. `beginSeatWrite` 读 state 而非 ref，同一 tick 的两次点击可能双双放行。
+8. `optionalClientId` 与 `requireClientId` 复制同一段形状校验。
+9. 注释写「乐观置灰 / 乐观放开」，实际是 `await` 成功后才改 state，不存在失败回滚窗口。
+10. 测试缺口：已释放锁不算 `mine`、跨场次不串、取消后名额释放均无用例。
+11. `client-id.ts` 的 `storage` 监听未测 `newValue === null`（另一标签页 `clear()`）。
+12. `deferred-work.md` 的 #69 仍登记为待办；`decision-log.md` 未记「GET 非法头必须 200」这条会被后续接口沿用的策略。
+13. 取消的 409 也可能来自 `concurrentConflict`（死锁 / 事务超时，锁其实仍有效），前端按码分支会显示成「这把锁已不在」—— 提示与事实相反。
+14. `CancelLockResponse` / `SeatView` 是手抄 DTO，无 `error-code-contract` 式漂移守卫。
+15. `fetchMock` 用 `url.split('/')[5]` 取 seatId，路径一改用例会静默变 NaN。
+16. 模块级 `storage` 监听无注销；`vi.resetModules` / HMR 会叠加。
+17. storage 事件中途换 id 时，在途写仍用旧 id，本浏览器自己锁的座位会显示为他人持有。
+18. `handleSelectSeat` / `handleCancelSeat` 重复约 40 行写流程。
 
 ## Review Triage Log
 
-（单轮评审的逐条判定）
+| # | 来源 | 判定 | 处置 |
+|---|---|---|---|
+| 1 | 盲审 + 边界 | patch | README 重写取消段、补可选头与 `mine`、补身份口径三条边界 |
+| 2 | 盲审 + 边界 | patch | `cancellable` 增加 `onCancel !== undefined`；`mineMark` 单独控制 aria；不传时禁用且无 `is-mine` |
+| 3 | 盲审 | patch | `tests/seat-map.dom.test.tsx` 补「无 `onCancel` 时 mine 座位禁用」 |
+| 4 | 盲审 | patch | 路由只给座位图响应加 `Cache-Control: no-store`；`tests/seat-map.test.ts` 断言该头 |
+| 5 | 盲审 + 边界 | patch | `is-mine` 改由 `cancellable` 控制；CSS 改为 `.seat.is-mine:enabled` / `:enabled:hover` |
+| 6 | 盲审 + 边界 | patch | `writeSeq` + `pendingWriteRef`，两处 `finally` 按写序号收尾；切场次递增序号作废旧写 |
+| 7 | 盲审 | patch | `beginSeatWrite` 读 ref（同步），不再依赖 state 的渲染时机 |
+| 8 | 盲审 | patch | 抽内部 `parseClientId`，`requireClientId` 的 400 文案与顺序不变 |
+| 9 | 盲审 | patch | 两处注释改为「成功后立即更新本地状态，不等下一拍轮询」 |
+| 10 | 盲审 | patch | 补「已释放不算 mine」「跨场次不串」；「取消后名额释放」由 1.5 的既有用例覆盖，不重复造端到端 |
+| 11 | 盲审 | patch | `tests/client-id.test.ts` 补 `newValue === null` 不采纳 |
+| 12 | 盲审 | patch | `deferred-work.md` #69 置 resolved；`decision-log.md` 新增 D-045（DTO/可选头/no-store）与 D-046（分码/写序号） |
+| 13 | 边界 | patch | 新增 `CONCURRENT_CONFLICT`(409)，`concurrentConflict()` 改用它；锁座/取消各加分支；`cancel-lock.test.ts` 对应断言改码（其余 409 未放宽） |
+| 14 | 盲审 | 拒收 | 与 1.2 的 `LockResponse` 同口径；DTO 漂移守卫是另一件事，不在本故事扩面 |
+| 15 | 盲审 | 拒收 | 既有写法，路径由用例自身钉住；改 mock 解析器收益不抵风险 |
+| 16 | 盲审 | 拒收 | SPA 里模块生命周期即页面生命周期，没有卸载点；测试的 `resetModules` 不在现有用例中使用 |
+| 17 | 边界 | 拒收 | spec 已声明「收敛而非绝不并发」；要彻底消除得让 App 感知身份变更并中止在途写，属服务端会话的替代品，超出范围 |
+| 18 | 盲审 | 拒收 | 两处乐观补丁语义不同（`locked+mine` / `available+false`），抽公共流程会让「改一处、另一处漏改」变成「改抽象、两处都变」，本轮不承担该风险 |
+
+**拒收 5 条均在上表写明理由**，其中 #13 属「评审改变了既有契约」——单独记为 `decision-log.md` D-046。
+
+## Execution Log
+
+- `npm run typecheck`：干净。
+- `npm test`：**12 文件 / 161 项全绿**（1.4b 新增 23 项：接口 9 + DOM 9 + clientId 3 + 契约/配置 2）。
+- 实现中新增了 spec 未预见的 `CONCURRENT_CONFLICT`（评审触发），`api.ts` / `errors.ts` 两端同步，`tests/error-code-contract.test.ts` 自动守住键集。
+- 限购文案随入口落地改回可执行动作：`lockLimitExceeded` 与前端分支从「请等待已锁定座位到期后再选」改为「请先释放一个已锁的座位」（`tests/app-lock.dom.test.tsx` 同步）。
+- `npm run build:web`：构建通过（19 modules，CSS 5.15 kB / JS 229.83 kB）。
+
+## Design Notes（补充）
+
+**为什么两处写流程不抽公共函数。** 锁座与取消在「成功后改什么」上完全不同：一个把座位改成 `locked + mine=true`，另一个改成 `available + mine=false`；可复用的只有守卫与收尾，而这两处恰恰是最不能抽象错的地方（第 6/7 条评审发现都出在收尾）。抽成 `runSeatWrite(action, patch)` 会让「改一个动作」需要同时理解三个函数，本轮选择保留重复、把守卫写成同一个模式，并在两处都加注释指向同一原因。
+
+**为什么不做「取消后名额释放」的端到端。** 1.5 的 `tests/lock-limit.test.ts` 已有「已取消的锁不占名额」用例，`cancelLock` 置 `released_at` 与手工释放走同一条账本语义；在 1.4b 再走一遍「取消 → 锁第 5 把」只是把两个已有的断言串起来，不增加新的失败模式。
+

@@ -435,7 +435,8 @@ describe('DELETE /api/shows/:showId/seats/:seatId/lock', () => {
         const response = await deleteLock(id, seatId, CLIENT_A);
 
         expect(response.status, String((conflict as Error).message)).toBe(409);
-        expect(response.body).toMatchObject({ error: { code: 'SEAT_NOT_AVAILABLE' } });
+        // 事务级冲突有自己的码：不是「没得取消」（SEAT_NOT_AVAILABLE），锁其实很可能还在。
+        expect(response.body).toMatchObject({ error: { code: 'CONCURRENT_CONFLICT' } });
         expect(response.body.error.message).toMatch(/重试/);
         // 原始错误不能被吞掉：至少留下一条含原始 code 的日志。
         expect(warned).toHaveBeenCalled();

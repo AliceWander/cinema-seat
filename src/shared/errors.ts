@@ -9,6 +9,12 @@ export const ErrorCodes = {
   SEAT_NOT_AVAILABLE: 'SEAT_NOT_AVAILABLE',
   LOCK_LIMIT_EXCEEDED: 'LOCK_LIMIT_EXCEEDED',
   NOT_LOCK_HOLDER: 'NOT_LOCK_HOLDER',
+  /**
+   * 事务级并发冲突（死锁 / 写冲突 / 事务与连接池超时），409 且可重试。
+   * 必须与 SEAT_NOT_AVAILABLE 分开：座位冲突意味着「这个座位没了」，而这个码意味着
+   * 「这次没做成，但状态多半没变」——前端据此措辞，才不会把「稍后重试」说成「这把锁已不在」。
+   */
+  CONCURRENT_CONFLICT: 'CONCURRENT_CONFLICT',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -66,15 +72,16 @@ export function seatNotAvailable(failedStatus: 'available' | 'locked' | 'sold'):
 /**
  * 锁座：同一 holder 的有效锁已达上限（409，FR-5）。
  * 与 `seatNotAvailable` 同为 409、但原因不同：座位是可选的一条，稳住的是「一个人能囤几把」，
- * 前端据此可以让观众先取消或等一把到期，而不是去点别的座位。
+ * 前端据此可以让观众先释放一把，而不是去点别的座位。
  * 上限数字随文案一起给出（`最多同时锁定 N 个`），界面直接展示 message 即可，不必自己拼。
- * 出路只能是「等」：取消界面尚未接入（1.4 只做了后端），让观众「先取消一把」是没有可执行动作的空话。
+ * 出路在 1.4b 之后是「先释放一把」：选座页给自己锁的座位加了取消入口，
+ * 所以文案给出的是可执行动作；在取消界面接入之前这里只能写「等待到期」（D-045 的范围外记录于 1.5 遗留）。
  */
 export function lockLimitExceeded(max: number): AppError {
   return new AppError(
     ErrorCodes.LOCK_LIMIT_EXCEEDED,
     409,
-    `最多同时锁定 ${max} 个座位，请等待已锁定座位到期后再选`,
+    `最多同时锁定 ${max} 个座位，请先释放一个已锁的座位`,
   );
 }
 
@@ -102,11 +109,12 @@ export function seatNotCancellable(failedStatus: 'available' | 'locked' | 'sold'
 
 /**
  * 事务级并发冲突（Prisma P2034 / P2028 / P2024、PostgreSQL 40P01 死锁）：可重试，不是服务端故障。
- * 映射为 409 而不是让它以 500 暴露 —— 观众重试一次即可。原始错误挂在 cause 上，便于线上追查。
+ * 独立错误码 CONCURRENT_CONFLICT（与 SEAT_NOT_AVAILABLE 分开）：冲突时事务已回滚，锁 / 座位多半
+ * 保持原样，前端不能把它说成「座位/锁没了」。原始错误挂在 cause 上，便于线上追查。
  */
 export function concurrentConflict(cause?: unknown): AppError {
   return new AppError(
-    ErrorCodes.SEAT_NOT_AVAILABLE,
+    ErrorCodes.CONCURRENT_CONFLICT,
     409,
     '操作与并发请求冲突，请稍后重试',
     cause,

@@ -33,12 +33,16 @@ const SEATS = [
 const POLL_MS = 1000;
 
 let statuses: Record<number, SeatStatus> = {};
+/** 服务端按 holder 算出的 mine（按座位 id）。 */
+let mines: Record<number, boolean> = {};
 let pollFails = false;
 let lockResult: 201 | 409 = 201;
 /** 409 的原因：座位已被抢（默认）/ 本人持锁名额已满（LOCK_LIMIT_EXCEEDED）。 */
 let lockConflict: 'seat' | 'limit' = 'seat';
 /** 锁座请求的异常出口：网络层抛错 / 服务端 500。null 表示按 lockResult 正常回包。 */
 let lockFailure: 'network' | 'server' | null = null;
+/** 取消锁的出口：200 成功 / 403 不是本人 / 409 没得取消 / 409 事务级并发冲突（可重试）。 */
+let cancelResult: 200 | 403 | 409 | 'conflict' = 200;
 /** 把读 / 写的响应挂住，模拟「服务端迟迟不回」。 */
 let holdRead = false;
 let holdLock = false;
@@ -82,6 +86,13 @@ function releaseAll(): void {
   for (const release of pending) release();
 }
 
+/** 只放行最早挂住的那一个响应：用于「旧请求回来时新请求仍在途」这类顺序断言。 */
+function releaseNext(): void {
+  const [first] = releases;
+  releases = releases.slice(1);
+  first?.();
+}
+
 function seatMapBody(showId: number) {
   return {
     show: showId === SHOW_B.id ? SHOW_B : SHOW_A,
@@ -90,6 +101,7 @@ function seatMapBody(showId: number) {
       rowLabel,
       colLabel,
       status: statuses[id] ?? 'available',
+      mine: mines[id] ?? false,
     })),
   };
 }
@@ -99,6 +111,33 @@ const fetchMock = vi.fn(async (input: string, init?: RequestInit): Promise<Respo
   const signal = init?.signal;
 
   if (url === '/api/shows') return json({ shows: [SHOW_A, SHOW_B] });
+
+  if (init?.method === 'DELETE') {
+    // 取消自己的锁：复用 1.4 的 DELETE，路径与锁座相同。
+    const seatId = Number(url.split('/')[5]);
+    let response: Response;
+    if (cancelResult === 200) {
+      statuses[seatId] = 'available';
+      mines[seatId] = false;
+      response = json({ seat: { id: seatId, status: 'available' } });
+    } else if (cancelResult === 'conflict') {
+      response = json(
+        { error: { code: 'CONCURRENT_CONFLICT', message: '操作与并发请求冲突，请稍后重试' } },
+        409,
+      );
+    } else if (cancelResult === 403) {
+      response = json(
+        { error: { code: 'NOT_LOCK_HOLDER', message: '该座位不是由你锁定的，无法取消' } },
+        403,
+      );
+    } else {
+      response = json(
+        { error: { code: 'SEAT_NOT_AVAILABLE', message: '该座位当前未被锁定，无需取消' } },
+        409,
+      );
+    }
+    return holdLock ? hold(response, signal) : response;
+  }
 
   if (init?.method === 'POST') {
     if (lockFailure === 'network') throw new TypeError('网络断了');
@@ -115,7 +154,7 @@ const fetchMock = vi.fn(async (input: string, init?: RequestInit): Promise<Respo
               {
                 error: {
                   code: 'LOCK_LIMIT_EXCEEDED',
-                  message: '最多同时锁定 4 个座位，请等待已锁定座位到期后再选',
+                  message: '最多同时锁定 4 个座位，请先释放一个已锁的座位',
                 },
               },
               409,
@@ -172,6 +211,17 @@ function postCalls(): typeof fetchMock.mock.calls {
   return fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST');
 }
 
+function deleteCalls(): typeof fetchMock.mock.calls {
+  return fetchMock.mock.calls.filter(([, init]) => init?.method === 'DELETE');
+}
+
+/** 所有写请求（锁座 + 取消）：统一在途闸的断言只看它们。 */
+function writeCalls(): typeof fetchMock.mock.calls {
+  return fetchMock.mock.calls.filter(
+    ([, init]) => init?.method === 'POST' || init?.method === 'DELETE',
+  );
+}
+
 describe('App 锁座与轮询', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -179,10 +229,12 @@ describe('App 锁座与轮询', () => {
     fetchMock.mockClear();
 
     statuses = { 33: 'available', 34: 'available', 41: 'available' };
+    mines = {};
     pollFails = false;
     lockResult = 201;
     lockConflict = 'seat';
     lockFailure = null;
+    cancelResult = 200;
     holdRead = false;
     holdLock = false;
     releases = [];
@@ -280,7 +332,7 @@ describe('App 锁座与轮询', () => {
 
     // 限购与「座位被抢」同为 409，但文案必须点破原因：换座位没用，只能等。
     expect(alerts(container)).toHaveLength(1);
-    expect(container.textContent).toContain('你已锁定 4 个座位，请等待到期后再选');
+    expect(container.textContent).toContain('你已锁定 4 个座位，请先释放一个已锁的座位');
     expect(container.textContent).not.toContain('已被选择');
     // 限购失败不是「这把锁成功了」：座位不能被乐观置灰。
     expect(seatElement(container).dataset.seatStatus).toBe('available');
@@ -319,7 +371,7 @@ describe('App 锁座与轮询', () => {
     expect(seatElement(container).dataset.seatStatus).toBe('available');
   });
 
-  it('在途锁座以失败结束后，不再显示「正在锁定上一个座位」', async () => {
+  it('在途锁座以失败结束后，不再显示「正在处理上一个座位」', async () => {
     const { container } = render(<App />);
     await flush();
 
@@ -335,7 +387,7 @@ describe('App 锁座与轮询', () => {
       seatElement(container, 'A4').click();
     });
     await flush();
-    expect(container.textContent).toContain('正在锁定上一个座位');
+    expect(container.textContent).toContain('正在处理上一个座位');
 
     // 第一个请求以 409 结束：已经没有在途请求，这句提示必须消失，只留「已被选择」。
     await act(async () => {
@@ -343,7 +395,7 @@ describe('App 锁座与轮询', () => {
     });
     await flush();
 
-    expect(container.textContent).not.toContain('正在锁定上一个座位');
+    expect(container.textContent).not.toContain('正在处理上一个座位');
     expect(alerts(container)).toHaveLength(1);
     expect(container.textContent).toContain('已被选择');
     expect(seatElement(container, 'A4').disabled).toBe(false);
@@ -391,7 +443,7 @@ describe('App 锁座与轮询', () => {
     });
     await flush();
 
-    expect(container.textContent).toContain('正在锁定上一个座位');
+    expect(container.textContent).toContain('正在处理上一个座位');
     expect(postCalls()).toHaveLength(1);
 
     await act(async () => {
@@ -482,5 +534,208 @@ describe('App 锁座与轮询', () => {
     }
 
     expect(seatElement(container).dataset.seatStatus).toBe('available');
+  });
+
+  it('座位图读请求带上浏览器身份（可选头，服务端据此算 mine）', async () => {
+    const { container } = render(<App />);
+    await flush();
+
+    const readCall = fetchMock.mock.calls.find(
+      ([input]) => String(input) === `/api/shows/${SHOW_A.id}/seats`,
+    );
+    const headers = (readCall?.[1]?.headers ?? {}) as Record<string, string>;
+    expect(headers['X-Client-Id']).toBe(getClientId());
+    expect(seatElement(container).dataset.seatStatus).toBe('available');
+  });
+
+  it('点自己已锁的座位发出 DELETE（带 X-Client-Id），成功后回到可选并提示「已释放」', async () => {
+    statuses[33] = 'locked';
+    mines[33] = true;
+    const { container } = render(<App />);
+    await flush();
+
+    const seat = seatElement(container, 'A3');
+    expect(seat.dataset.seatStatus).toBe('locked');
+    // 服务端说这把锁是我的：可点，且带 is-mine 标识。
+    expect(seat.classList.contains('is-mine')).toBe(true);
+    expect(seat.disabled).toBe(false);
+
+    await act(async () => {
+      seat.click();
+    });
+    await flush();
+
+    // 乐观回到可选（不新增状态类、也不残留 mine 标记）。
+    const released = seatElement(container, 'A3');
+    expect(released.dataset.seatStatus).toBe('available');
+    expect(released.classList.contains('is-mine')).toBe(false);
+    expect(container.textContent).toContain('已释放 A3');
+
+    // 复用 1.4 的 DELETE，路径与锁座相同，并带上浏览器身份。
+    const [deleteCall] = deleteCalls();
+    expect(deleteCall?.[0]).toBe(`/api/shows/${SHOW_A.id}/seats/33/lock`);
+    const headers = (deleteCall?.[1]?.headers ?? {}) as Record<string, string>;
+    expect(headers['X-Client-Id']).toBe(getClientId());
+    // 一次点击只发一个写请求（随后的一拍后台读是允许的）。
+    expect(writeCalls()).toHaveLength(1);
+    expect(postCalls()).toHaveLength(0);
+  });
+
+  it('取消时锁已不在（409）提示「这把锁已不在」，不复用「已被选择」', async () => {
+    statuses[33] = 'locked';
+    mines[33] = true;
+    cancelResult = 409;
+    const { container } = render(<App />);
+    await flush();
+
+    await act(async () => {
+      seatElement(container, 'A3').click();
+    });
+    await flush();
+
+    expect(alerts(container)).toHaveLength(1);
+    expect(container.textContent).toContain('A3 的锁已不在');
+    expect(container.textContent).toContain('可能已到期或被其他标签页取消');
+    expect(container.textContent).not.toContain('已被选择');
+  });
+
+  it('取消遇到并发冲突（409 CONCURRENT_CONFLICT）：提示「可能仍在，请稍后重试」，不说「锁已不在」', async () => {
+    statuses[33] = 'locked';
+    mines[33] = true;
+    cancelResult = 'conflict';
+    const { container } = render(<App />);
+    await flush();
+
+    await act(async () => {
+      seatElement(container, 'A3').click();
+    });
+    await flush();
+
+    // 事务回滚、锁多半还在：文案不能说成「没了」，座位也不能被本地改回可选。
+    expect(alerts(container)).toHaveLength(1);
+    expect(container.textContent).toContain('A3 操作冲突，这把锁可能仍在，请稍后重试并刷新');
+    expect(container.textContent).not.toContain('锁已不在');
+    expect(seatElement(container, 'A3').dataset.seatStatus).toBe('locked');
+  });
+
+  it('取消他人的锁（403）提示「不属于当前浏览器」', async () => {
+    statuses[33] = 'locked';
+    mines[33] = true;
+    cancelResult = 403;
+    const { container } = render(<App />);
+    await flush();
+
+    await act(async () => {
+      seatElement(container, 'A3').click();
+    });
+    await flush();
+
+    expect(alerts(container)).toHaveLength(1);
+    expect(container.textContent).toContain('A3 的锁不属于当前浏览器');
+  });
+
+  it('取消在途时点其它座位：给出可见提示，且不发第二个写请求', async () => {
+    statuses[33] = 'locked';
+    mines[33] = true;
+    holdLock = true;
+    const { container } = render(<App />);
+    await flush();
+
+    await act(async () => {
+      seatElement(container, 'A3').click();
+    });
+    await flush();
+    expect(writeCalls()).toHaveLength(1);
+
+    await act(async () => {
+      seatElement(container, 'A4').click();
+    });
+    await flush();
+
+    expect(container.textContent).toContain('正在处理上一个座位');
+    expect(writeCalls()).toHaveLength(1);
+
+    await act(async () => {
+      releaseAll();
+    });
+    await flush();
+
+    expect(container.textContent).toContain('已释放 A3');
+    expect(seatElement(container, 'A3').dataset.seatStatus).toBe('available');
+  });
+
+  it('取消在途切场次：旧场次的结果不写进新场次', async () => {
+    statuses[33] = 'locked';
+    mines[33] = true;
+    holdLock = true;
+    const { container } = render(<App />);
+    await flush();
+
+    await act(async () => {
+      seatElement(container, 'A3').click();
+    });
+    await flush();
+
+    const select = container.querySelector('select');
+    if (select === null) throw new Error('场次选择器未渲染');
+    await act(async () => {
+      fireEvent.change(select, { target: { value: String(SHOW_B.id) } });
+    });
+    await flush();
+
+    await act(async () => {
+      releaseAll();
+    });
+    await flush();
+
+    expect(container.textContent).not.toContain('已释放 A3');
+    expect(alerts(container)).toHaveLength(0);
+    expect(seatElement(container, 'B1').dataset.seatStatus).toBe('available');
+  });
+
+  it('#69 旧场次的写请求收尾，不清掉新场次的在途标记', async () => {
+    holdLock = true;
+    const { container } = render(<App />);
+    await flush();
+
+    // 场次 A：锁 A3（POST 在途）。
+    await act(async () => {
+      seatElement(container, 'A3').click();
+    });
+    await flush();
+    expect(postCalls()).toHaveLength(1);
+
+    // 切到场次 B，并在 B 上发起一次新的写请求（仍挂住）。
+    const select = container.querySelector('select');
+    if (select === null) throw new Error('场次选择器未渲染');
+    await act(async () => {
+      fireEvent.change(select, { target: { value: String(SHOW_B.id) } });
+    });
+    await flush();
+
+    await act(async () => {
+      seatElement(container, 'B1').click();
+    });
+    await flush();
+    expect(postCalls()).toHaveLength(2);
+    expect(seatElement(container, 'B1').disabled).toBe(true);
+
+    // 只放行旧场次那一笔：结果被丢弃，且不得清掉 B1 的在途标记（否则按钮提前解禁）。
+    await act(async () => {
+      releaseNext();
+    });
+    await flush();
+
+    expect(container.textContent).not.toContain('已锁定 A3');
+    expect(seatElement(container, 'B1').disabled).toBe(true);
+
+    // 再放行 B 的那一笔：正常落地。
+    await act(async () => {
+      releaseAll();
+    });
+    await flush();
+
+    expect(container.textContent).toContain('已锁定 B1');
+    expect(seatElement(container, 'B1').dataset.seatStatus).toBe('locked');
   });
 });

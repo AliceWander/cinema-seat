@@ -12,8 +12,11 @@ export const API_ERROR_CODES = {
   // 锁座被拒（409）：该 holder 的有效锁已达上限 4（FR-5）。与座位冲突同为 409，但原因不同 ——
   // 后端的 message 已含「最多同时锁定 4 个」的完整文案，界面直接展示即可，暂不需要按码分支。
   LOCK_LIMIT_EXCEEDED: 'LOCK_LIMIT_EXCEEDED',
-  // 取消锁被拒（403）：该座位不是当前 clientId 锁的。本次只加后端接口，界面尚未使用该码。
+  // 取消锁被拒（403）：该座位不是当前 clientId 锁的。界面按「不属于当前浏览器」措辞。
   NOT_LOCK_HOLDER: 'NOT_LOCK_HOLDER',
+  // 事务级并发冲突（409，可重试）：事务已回滚、状态多半没变。与 SEAT_NOT_AVAILABLE 分开，
+  // 否则「稍后重试」会被显示成「座位/锁已不在」。
+  CONCURRENT_CONFLICT: 'CONCURRENT_CONFLICT',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -57,7 +60,7 @@ async function readError(response: Response): Promise<ApiError> {
 const REQUEST_TIMEOUT_MS = 10_000;
 
 interface RequestOptions {
-  method?: 'GET' | 'POST';
+  method?: 'GET' | 'POST' | 'DELETE';
   headers?: Record<string, string>;
   signal?: AbortSignal;
 }
@@ -86,8 +89,19 @@ export function fetchShows(signal?: AbortSignal): Promise<ShowListResponse> {
   return requestJson<ShowListResponse>('/api/shows', { signal });
 }
 
-export function fetchSeatMap(showId: number, signal?: AbortSignal): Promise<SeatMapResponse> {
-  return requestJson<SeatMapResponse>(`/api/shows/${showId}/seats`, { signal });
+/**
+ * 座位图：`X-Client-Id` 是可选头（服务端据此算 `mine`）。
+ * 传 null 时不带头 —— 服务端按匿名处理并正常 200，不会 400。
+ */
+export function fetchSeatMap(
+  showId: number,
+  clientId: string | null,
+  signal?: AbortSignal,
+): Promise<SeatMapResponse> {
+  return requestJson<SeatMapResponse>(`/api/shows/${showId}/seats`, {
+    headers: clientId === null ? {} : { 'X-Client-Id': clientId },
+    signal,
+  });
 }
 
 /** 锁座成功后的响应体：只有这把锁，座位图 DTO 不加字段（无 lockedUntil / 无倒计时）。 */
@@ -108,6 +122,32 @@ export function lockSeat(
 ): Promise<LockResponse> {
   return requestJson<LockResponse>(`/api/shows/${showId}/seats/${seatId}/lock`, {
     method: 'POST',
+    headers: { 'X-Client-Id': clientId },
+    signal,
+  });
+}
+
+/** 取消锁成功后的响应体：只说「这个座位回到了可选」，不暴露曾由谁持有。 */
+export interface CancelLockResponse {
+  seat: {
+    id: number;
+    status: 'available';
+  };
+}
+
+/**
+ * 取消自己的持锁（复用 1.4 的 DELETE，不新增接口）。
+ * 403 以 ApiError(code='NOT_LOCK_HOLDER') 抛出、409 以 ApiError(code='SEAT_NOT_AVAILABLE') 抛出，
+ * 两种失败在取消语境下措辞不同（见 App）。
+ */
+export function cancelLock(
+  showId: number,
+  seatId: number,
+  clientId: string,
+  signal?: AbortSignal,
+): Promise<CancelLockResponse> {
+  return requestJson<CancelLockResponse>(`/api/shows/${showId}/seats/${seatId}/lock`, {
+    method: 'DELETE',
     headers: { 'X-Client-Id': clientId },
     signal,
   });

@@ -6,6 +6,9 @@
  */
 const STORAGE_KEY = 'cinema-seat.client-id';
 
+/** 仅供测试与 `storage` 事件比对：同一个 key 才是「本页身份被别的标签页改写」。 */
+export const CLIENT_ID_STORAGE_KEY = STORAGE_KEY;
+
 /** 与后端 src/shared/identity.ts 的 CLIENT_ID_PATTERN 同源；tests/client-id.test.ts 守住两边一致。 */
 const CLIENT_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 
@@ -54,10 +57,32 @@ export function getClientId(): string {
 
   // 回读：两个标签页同时首载时会各自读到空存储、各写一个 id，后写者覆盖前者。
   // 采用「回读到的那个」= 采用存储里的最终值，后完成写入的标签页不会把对方写的 id 顶掉。
-  // 保证范围仅此而已：**先**完成首载的标签页仍持有内存里的旧 id，直到整页重载才一致。
-  // 要让已加载的标签页也收敛，得监听 storage 事件 —— 留给 1.5 做限购时处理。
+  // 「已加载的标签页」靠下面的 storage 监听收敛（先写者收不到自己的事件，但会收到后写者的事件）。
   cached = readStored() ?? created;
   return cached;
+}
+
+/**
+ * 跨标签页收敛：另一个标签页写入后，本页内存里的 id 必须跟上，否则会出现
+ * 「两标签页各算一个 holder、名额翻倍」。
+ *
+ * 只采纳「key 匹配 **且** 新值形状合法」的写入：形状非法（旧版本 / 手工改动）宁可忽略，
+ * 也不要让本页拿着一个后端会 400 的 id 去锁座。删除（newValue === null）同样忽略 ——
+ * 本页仍持有合法 id，另一个标签页随后会重新写入并再次触发本监听。
+ *
+ * 注意 `storage` 事件**只**在其它标签页写入时触发，所以这里不会与自己写入形成回环。
+ * 边界：两个标签页在同一个 tick 内首载且都已完成写入时，仍可能短暂并存两个 id；
+ * 本页承诺的是「收敛」，不是「绝不并发」—— 彻底消除需要登录 / 会话。
+ */
+function adoptSharedId(event: StorageEvent): void {
+  if (event.key !== STORAGE_KEY) return;
+  const next = event.newValue;
+  if (next === null || !CLIENT_ID_PATTERN.test(next)) return;
+  cached = next;
+}
+
+if (typeof globalThis.window?.addEventListener === 'function') {
+  globalThis.window.addEventListener('storage', adoptSharedId);
 }
 
 /** 仅供测试：丢掉模块级缓存，模拟「新开一个浏览器（独立 localStorage）」。 */

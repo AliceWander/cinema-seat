@@ -7,9 +7,11 @@ import { SeatMap } from '../web/src/SeatMap';
 import type { SeatStatus, SeatView } from '../web/src/types';
 
 const SEATS: SeatView[] = [
-  { id: 1, rowLabel: 'A', colLabel: '1', status: 'available' },
-  { id: 2, rowLabel: 'A', colLabel: '2', status: 'locked' },
-  { id: 3, rowLabel: 'A', colLabel: '3', status: 'sold' },
+  { id: 1, rowLabel: 'A', colLabel: '1', status: 'available', mine: false },
+  { id: 2, rowLabel: 'A', colLabel: '2', status: 'locked', mine: false },
+  { id: 3, rowLabel: 'A', colLabel: '3', status: 'sold', mine: false },
+  // 本人持有的锁：唯一的取消入口（mine 由服务端给出，前端只读）。
+  { id: 4, rowLabel: 'A', colLabel: '4', status: 'locked', mine: true },
 ];
 
 /**
@@ -28,7 +30,7 @@ describe('SeatMap 渲染', () => {
     const { container } = render(<SeatMap seats={SEATS} loading={false} />);
 
     const elements = seatElements(container);
-    expect(elements).toHaveLength(3);
+    expect(elements).toHaveLength(4);
 
     for (const element of elements) {
       const statusClasses = [...element.classList].filter((name) => name.startsWith('seat--'));
@@ -39,16 +41,94 @@ describe('SeatMap 渲染', () => {
     const statuses = elements.map((element) =>
       [...element.classList].find((name) => name.startsWith('seat--')),
     );
-    expect(statuses).toEqual(['seat--available', 'seat--locked', 'seat--sold']);
+    expect(statuses).toEqual([
+      'seat--available',
+      'seat--locked',
+      'seat--sold',
+      'seat--locked',
+    ]);
   });
 
-  it('已锁/已售座位不可点击，可选座位可点击', () => {
-    const { container } = render(<SeatMap seats={SEATS} loading={false} />);
-    const [available, locked, sold] = seatElements(container);
+  it('「mine」只用 is-mine 附加类标识，绝不多出一个 seat--* 状态类', () => {
+    // 传入 onCancel 才是「真能释放」：is-mine 只在这时出现（不传的用例见下面）。
+    const { container } = render(<SeatMap seats={SEATS} loading={false} onCancel={vi.fn()} />);
+    const [available, otherLocked, sold, myLocked] = seatElements(container);
+
+    // 他人的座位不带 is-mine；自己的锁带。两者状态类都仍恰一个 seat--locked。
+    expect(available?.classList.contains('is-mine')).toBe(false);
+    expect(otherLocked?.classList.contains('is-mine')).toBe(false);
+    expect(sold?.classList.contains('is-mine')).toBe(false);
+    expect(myLocked?.classList.contains('is-mine')).toBe(true);
+
+    expect([...(myLocked?.classList ?? [])].filter((name) => name.startsWith('seat--'))).toEqual([
+      'seat--locked',
+    ]);
+    expect([...(myLocked?.classList ?? [])]).not.toContain('seat--mine');
+    expect(myLocked?.dataset.seatMine).toBe('true');
+    expect(otherLocked?.dataset.seatMine).toBe('false');
+  });
+
+  it('已锁（他人）/已售座位不可点击，可选座位与自己锁的座位可点击', () => {
+    const { container } = render(<SeatMap seats={SEATS} loading={false} onCancel={vi.fn()} />);
+    const [available, otherLocked, sold, myLocked] = seatElements(container);
 
     expect(available?.disabled).toBe(false);
-    expect(locked?.disabled).toBe(true);
+    expect(otherLocked?.disabled).toBe(true);
     expect(sold?.disabled).toBe(true);
+    // 自己锁的座位是取消入口：可点，且文案写明「点此释放」。
+    expect(myLocked?.disabled).toBe(false);
+    expect(myLocked?.getAttribute('aria-label')).toContain('点此释放');
+    expect(myLocked?.getAttribute('title')).toContain('点此释放');
+    expect(otherLocked?.getAttribute('aria-label')).not.toContain('点此释放');
+  });
+
+  it('点自己锁的座位触发 onCancel（不是 onSelect）；他人锁的座位什么都不触发', () => {
+    const onSelect = vi.fn();
+    const onCancel = vi.fn();
+    const { container } = render(
+      <SeatMap seats={SEATS} loading={false} onSelect={onSelect} onCancel={onCancel} />,
+    );
+    const [, otherLocked, , myLocked] = seatElements(container);
+
+    myLocked?.click();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onCancel).toHaveBeenCalledWith(SEATS[3]);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    otherLocked?.click();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it('不传 onCancel 时，mine 的 locked 座位不可点、无 is-mine，也不写「点此释放」', () => {
+    const { container } = render(<SeatMap seats={SEATS} loading={false} />);
+    const myLocked = container.querySelector<HTMLButtonElement>('[data-seat="A4"]');
+
+    // 没有取消出口就不能装作有：按钮必须禁用，视觉/无障碍标记也不能承诺「可释放」。
+    expect(myLocked?.disabled).toBe(true);
+    expect(myLocked?.classList.contains('is-mine')).toBe(false);
+    expect(myLocked?.getAttribute('aria-label')).not.toContain('点此释放');
+    expect(myLocked?.getAttribute('title')).toBeNull();
+    // 但仍如实告诉读屏：这把锁是你自己的。
+    expect(myLocked?.getAttribute('aria-label')).toContain('你锁的');
+    // 契约不变：仍恰一个状态类。
+    expect([...(myLocked?.classList ?? [])].filter((name) => name.startsWith('seat--'))).toEqual([
+      'seat--locked',
+    ]);
+    expect(container.textContent).toContain('你已锁 1 把');
+    expect(container.textContent).not.toContain('点自己已锁的座位可释放');
+  });
+
+  it('summary 显示「你已锁 N 把」，没有自己的锁时不显示', () => {
+    const withMine = render(<SeatMap seats={SEATS} loading={false} />);
+    expect(withMine.container.textContent).toContain('你已锁 1 把');
+
+    withMine.unmount();
+
+    const withoutMine = render(
+      <SeatMap seats={SEATS.filter((seat) => !seat.mine)} loading={false} />,
+    );
+    expect(withoutMine.container.textContent).not.toContain('你已锁');
   });
 
   it('点可选座位触发 onSelect；已锁/已售不触发（锁座入口只开给可选座）', () => {
@@ -69,8 +149,8 @@ describe('SeatMap 渲染', () => {
   it('锁座进行中的座位被禁用，其余可选座位仍可点', () => {
     const onSelect = vi.fn();
     const seats: SeatView[] = [
-      { id: 10, rowLabel: 'A', colLabel: '1', status: 'available' },
-      { id: 11, rowLabel: 'A', colLabel: '2', status: 'available' },
+      { id: 10, rowLabel: 'A', colLabel: '1', status: 'available', mine: false },
+      { id: 11, rowLabel: 'A', colLabel: '2', status: 'available', mine: false },
     ];
     const { container } = render(
       <SeatMap seats={seats} loading={false} onSelect={onSelect} pendingSeatId={10} />,

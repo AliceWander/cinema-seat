@@ -40,18 +40,28 @@ interface SeatMapProps {
   loading: boolean;
   /** 点可选座位触发锁座；不传则座位图保持只读（1.1 的契约不变）。 */
   onSelect?: (seat: SeatView) => void;
-  /** 正在锁座的座位：只禁用它自己，避免重复点击，也不让整张图闪 loading。 */
+  /** 点「自己锁的」座位触发取消（`mine` 由服务端给出）；不传则自己的锁也保持只读。 */
+  onCancel?: (seat: SeatView) => void;
+  /** 正在写（锁座 / 取消）的座位：只禁用它自己，避免重复点击，也不让整张图闪 loading。 */
   pendingSeatId?: number | null;
 }
 
 /**
  * 座位图：CSS Grid 渲染。每个座位元素只挂一个状态 class
- * （seat--available / seat--locked / seat--sold），三者互斥。
+ * （seat--available / seat--locked / seat--sold），三者互斥；`is-mine` 只是附加标记，
+ * 不参与状态语义，也不能写成 `seat--mine`（契约测试按 `seat--*` 前缀数状态类）。
  */
-export function SeatMap({ seats, loading, onSelect, pendingSeatId = null }: SeatMapProps) {
+export function SeatMap({
+  seats,
+  loading,
+  onSelect,
+  onCancel,
+  pendingSeatId = null,
+}: SeatMapProps) {
   const rows = useMemo(() => groupByRow(seats), [seats]);
   const columnCount = useMemo(() => maxColumn(seats), [seats]);
   const availableCount = seats.filter((seat) => seat.status === 'available').length;
+  const mineCount = seats.filter((seat) => seat.mine).length;
 
   if (loading && seats.length === 0) {
     return <p className="seat-map__hint">座位图加载中…</p>;
@@ -78,20 +88,38 @@ export function SeatMap({ seats, loading, onSelect, pendingSeatId = null }: Seat
             <div className="seat-row__seats">
               {row.seats.map((seat) => {
                 const selectable = seat.status === 'available';
+                // mineMark 只表示「服务端说这把锁是你的」；cancellable 还要求调用方真的接了取消，
+                // 否则按钮看起来可点、点下去却没动作（比不可点更糟）。
+                const mineMark = seat.status === 'locked' && seat.mine;
+                const cancellable = mineMark && onCancel !== undefined;
                 const pending = pendingSeatId === seat.id;
 
                 return (
                   <button
                     key={seat.id}
                     type="button"
-                    className={`seat seat--${seat.status}`}
+                    className={`seat seat--${seat.status}${cancellable ? ' is-mine' : ''}`}
                     style={{ gridColumn: Number(seat.colLabel) || undefined }}
-                    // 已锁/已售不可点；可选座位发起锁座（1.2）。
-                    disabled={!selectable || pending}
-                    aria-label={`${seat.rowLabel}${seat.colLabel} ${STATUS_LABEL[seat.status]}`}
+                    // 已锁（非本人）/已售不可点；可选座位发起锁座（1.2），自己锁的发起取消（1.4b）。
+                    disabled={!(selectable || cancellable) || pending}
+                    aria-label={
+                      cancellable
+                        ? `${seat.rowLabel}${seat.colLabel} 已锁定（你锁的），点此释放`
+                        : mineMark
+                          ? `${seat.rowLabel}${seat.colLabel} 已锁定（你锁的）`
+                          : `${seat.rowLabel}${seat.colLabel} ${STATUS_LABEL[seat.status]}`
+                    }
+                    title={cancellable ? `${seat.rowLabel}${seat.colLabel} 点此释放` : undefined}
                     data-seat={`${seat.rowLabel}${seat.colLabel}`}
                     data-seat-status={seat.status}
-                    onClick={selectable ? () => onSelect?.(seat) : undefined}
+                    data-seat-mine={seat.mine ? 'true' : 'false'}
+                    onClick={
+                      selectable
+                        ? () => onSelect?.(seat)
+                        : cancellable
+                          ? () => onCancel?.(seat)
+                          : undefined
+                    }
                   >
                     {seat.colLabel}
                   </button>
@@ -113,6 +141,9 @@ export function SeatMap({ seats, loading, onSelect, pendingSeatId = null }: Seat
 
       <p className="seat-map__summary">
         可选 {availableCount} / 共 {seats.length} 座
+        {mineCount > 0
+          ? ` · 你已锁 ${mineCount} 把${onCancel === undefined ? '' : '（点自己已锁的座位可释放）'}`
+          : ''}
       </p>
     </section>
   );

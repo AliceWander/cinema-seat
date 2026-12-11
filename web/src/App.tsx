@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { API_ERROR_CODES, ApiError, fetchSeatMap, fetchShows, lockSeat } from './api';
+import {
+  API_ERROR_CODES,
+  ApiError,
+  cancelLock,
+  fetchSeatMap,
+  fetchShows,
+  lockSeat,
+} from './api';
 import { getClientId } from './client-id';
 import { SeatMap } from './SeatMap';
 import type { SeatMapResponse, SeatView, ShowSummary } from './types';
@@ -63,7 +70,8 @@ export default function App() {
   const [seatMapStale, setSeatMapStale] = useState(false);
   const [refreshedAt, setRefreshedAt] = useState<Date | null>(null);
 
-  const [lockingSeatId, setLockingSeatId] = useState<number | null>(null);
+  // 写操作（锁座 / 取消）的统一在途标记：同一时刻只允许一个写请求，两个动作共用这把闸。
+  const [pendingSeatId, setPendingSeatId] = useState<number | null>(null);
   const [lockNotice, setLockNotice] = useState<string | null>(null);
   const [lockError, setLockError] = useState<string | null>(null);
 
@@ -74,6 +82,10 @@ export default function App() {
   const backgroundInFlight = useRef(false);
   // 异步回调里拿「此刻在看哪个场次」，不能用闭包里的旧 selectedShowId。
   const selectedShowIdRef = useRef<number | null>(null);
+  // 写请求序号 + 当前在途写请求的序号：收尾时按序号比对，而不是按场次 id 比对。
+  // 只比场次会被 A→B→A 骗过（旧请求回来时场次 id 又和对上了），误清新写的在途标记。
+  const writeSeq = useRef(0);
+  const pendingWriteRef = useRef<number | null>(null);
 
   useEffect(() => {
     selectedShowIdRef.current = selectedShowId;
@@ -139,7 +151,7 @@ export default function App() {
       }
 
       try {
-        const response = await fetchSeatMap(showId, controller.signal);
+        const response = await fetchSeatMap(showId, getClientId(), controller.signal);
         if (seq !== requestSeq.current) return;
         setSeatMap(response);
         setRefreshedAt(new Date());
@@ -195,21 +207,49 @@ export default function App() {
 
   const visibleSeatMap = seatMap !== null && seatMap.show.id === selectedShowId ? seatMap : null;
 
+  /**
+   * 写操作的统一在途闸：锁座与取消都先过这里。返回本次写请求的序号（null = 被挡下）。
+   *
+   * 判在途读 **ref** 而不是 state：`setPendingSeatId` 要到下一次渲染才生效，
+   * 同一 tick 里的两次点击若都读 state 会双双放行；ref 是同步写入的，第二下必然被挡。
+   */
+  const beginSeatWrite = useCallback((seatId: number): number | null => {
+    if (pendingWriteRef.current !== null) {
+      setLockNotice('正在处理上一个座位，请稍候…');
+      return null;
+    }
+    writeSeq.current += 1;
+    pendingWriteRef.current = writeSeq.current;
+    setPendingSeatId(seatId);
+    setLockNotice(null);
+    setLockError(null);
+    return writeSeq.current;
+  }, []);
+
+  /**
+   * 写操作成功后作废在途读：早于本次写入发出的轮询响应若落在成功后本地更新之后，
+   * 会把座位覆盖回旧值（锁座被打回 available、取消被打回 locked）。
+   * 与 1.2 的 requestSeq / inFlight 是同一套守卫，不另造第二套。
+   */
+  const invalidateInFlightReads = useCallback((): void => {
+    requestSeq.current += 1;
+    inFlight.current?.abort();
+    inFlight.current = null;
+    foregroundInFlight.current = false;
+    backgroundInFlight.current = false;
+    setSeatMapLoading(false);
+  }, []);
+
   const handleSelectSeat = useCallback(
     async (seat: SeatView): Promise<void> => {
       if (selectedShowId === null) return;
 
-      if (lockingSeatId !== null) {
-        // 不静默：上一把锁还在途时点其它座位，要让用户知道页面没卡死。
-        setLockNotice('正在锁定上一个座位，请稍候…');
-        return;
-      }
+      // 上一把锁 / 上一次取消还在途：不静默，也不发第二个写请求。
+      const myWriteId = beginSeatWrite(seat.id);
+      if (myWriteId === null) return;
 
       const showId = selectedShowId;
       const label = `${seat.rowLabel}${seat.colLabel}`;
-      setLockingSeatId(seat.id);
-      setLockNotice(null);
-      setLockError(null);
 
       // 请求在途时切了场次：回来的结果属于旧场次，一律丢弃，不能写进旧场次的提示条。
       const isCurrentShow = (): boolean => selectedShowIdRef.current === showId;
@@ -218,23 +258,19 @@ export default function App() {
         await lockSeat(showId, seat.id, getClientId());
         if (!isCurrentShow()) return;
 
-        // 先作废在途的读请求：早于 POST 发出的轮询响应若落在置灰之后，
-        // 会把乐观置灰覆盖回 available（座位重新变可点）。
-        requestSeq.current += 1;
-        inFlight.current?.abort();
-        inFlight.current = null;
-        foregroundInFlight.current = false;
-        backgroundInFlight.current = false;
-        setSeatMapLoading(false);
+        invalidateInFlightReads();
 
-        // 乐观置灰：不等下一拍轮询，点击者立刻看到「这个座位是我的」。
+        // 成功后立即更新本地状态（不等下一拍轮询）：点击者马上看到「这个座位是我的」，
+        // 且 mine 标记同步为 true，这样在下一次刷新前也能点它取消。
         setSeatMap((current) =>
           current === null || current.show.id !== showId
             ? current
             : {
                 ...current,
                 seats: current.seats.map((item) =>
-                  item.id === seat.id ? { ...item, status: 'locked' as const } : item,
+                  item.id === seat.id
+                    ? { ...item, status: 'locked' as const, mine: true }
+                    : item,
                 ),
               },
         );
@@ -245,24 +281,98 @@ export default function App() {
       } catch (error) {
         if (!isCurrentShow()) return;
 
-        // 请求已结束：不能再留着「正在锁定上一个座位，请稍候…」——那是只在途时才成立的话。
+        // 请求已结束：不能再留着「正在处理上一个座位…」——那是只在途时才成立的话。
         setLockNotice(null);
         if (error instanceof ApiError && error.code === API_ERROR_CODES.SEAT_NOT_AVAILABLE) {
           // 409：座位已被别人先锁，或已售 —— 必须说清是「已被选择」，不能静默。
           setLockError(`${label} 已被选择，请换一个座位`);
         } else if (error instanceof ApiError && error.code === API_ERROR_CODES.LOCK_LIMIT_EXCEEDED) {
-          // 409 但原因不是座位：本人名额已满。文案不点名座位（换哪个都锁不上），只给出唯一的出路。
-          setLockError(`你已锁定 ${MAX_LOCKS_PER_HOLDER} 个座位，请等待到期后再选`);
+          // 409 但原因不是座位：本人名额已满。文案不点名座位（换哪个都锁不上），给出唯一可执行的动作 —— 释放一把。
+          setLockError(`你已锁定 ${MAX_LOCKS_PER_HOLDER} 个座位，请先释放一个已锁的座位`);
+        } else if (error instanceof ApiError && error.code === API_ERROR_CODES.CONCURRENT_CONFLICT) {
+          // 409 且事务已回滚：锁多半没立起来、状态也没变，重试即可（不是「座位被抢」）。
+          setLockError(`${label} 操作冲突，请稍后重试`);
         } else {
           setLockError(`${label} 锁座失败：${errorMessage(error)}`);
         }
         // 失败后拉一次最新座位图，让座位按库里的事实（已锁 / 已售）显示。
         void loadSeatMap(showId, { background: true });
       } finally {
-        setLockingSeatId(null);
+        // #69：只清「自己那一笔」的在途标记。按序号比对，A→B→A 时旧请求也不会清掉新写请求。
+        if (writeSeq.current === myWriteId) {
+          pendingWriteRef.current = null;
+          setPendingSeatId(null);
+        }
       }
     },
-    [selectedShowId, lockingSeatId, loadSeatMap],
+    [selectedShowId, beginSeatWrite, invalidateInFlightReads, loadSeatMap],
+  );
+
+  /**
+   * 取消自己的持锁（复用 1.4 的 `DELETE .../lock`，不新增接口）。
+   * 成功 = 账本释放 + `locked → available` 都成立（后端保证）；成功后立即把该座位更新为
+   * available，再拉一拍后台刷新对齐，别人下一拍轮询就能锁到这个座位。
+   * 失败文案与锁座分开措辞：403 是「不属于当前浏览器」，409 是「这把锁已不在」。
+   */
+  const handleCancelSeat = useCallback(
+    async (seat: SeatView): Promise<void> => {
+      if (selectedShowId === null) return;
+
+      const myWriteId = beginSeatWrite(seat.id);
+      if (myWriteId === null) return;
+
+      const showId = selectedShowId;
+      const label = `${seat.rowLabel}${seat.colLabel}`;
+      const isCurrentShow = (): boolean => selectedShowIdRef.current === showId;
+
+      try {
+        await cancelLock(showId, seat.id, getClientId());
+        if (!isCurrentShow()) return;
+
+        invalidateInFlightReads();
+
+        // 成功后立即更新本地状态（不等下一拍轮询）：座位马上可点（与锁座路径对称）。
+        setSeatMap((current) =>
+          current === null || current.show.id !== showId
+            ? current
+            : {
+                ...current,
+                seats: current.seats.map((item) =>
+                  item.id === seat.id
+                    ? { ...item, status: 'available' as const, mine: false }
+                    : item,
+                ),
+              },
+        );
+        setLockNotice(`已释放 ${label}`);
+
+        void loadSeatMap(showId, { background: true });
+      } catch (error) {
+        if (!isCurrentShow()) return;
+
+        setLockNotice(null);
+        if (error instanceof ApiError && error.code === API_ERROR_CODES.NOT_LOCK_HOLDER) {
+          // 403：这把锁挂在别人名下（串用 / 伪造 clientId）。不暴露是谁锁的。
+          setLockError(`${label} 的锁不属于当前浏览器，无法释放`);
+        } else if (error instanceof ApiError && error.code === API_ERROR_CODES.SEAT_NOT_AVAILABLE) {
+          // 409 在取消语境下不是「座位被抢」，而是「没得取消」：已到期被扫描器回收，
+          // 或被另一个标签页先取消了。不提示成错误态该有的「已被选择」。
+          setLockError(`${label} 的锁已不在（可能已到期或被其他标签页取消）`);
+        } else if (error instanceof ApiError && error.code === API_ERROR_CODES.CONCURRENT_CONFLICT) {
+          // 409 可重试：事务已回滚，锁很可能还在自己名下 —— 不能说成「锁已不在」。
+          setLockError(`${label} 操作冲突，这把锁可能仍在，请稍后重试并刷新`);
+        } else {
+          setLockError(`${label} 取消锁失败：${errorMessage(error)}`);
+        }
+        void loadSeatMap(showId, { background: true });
+      } finally {
+        if (writeSeq.current === myWriteId) {
+          pendingWriteRef.current = null;
+          setPendingSeatId(null);
+        }
+      }
+    },
+    [selectedShowId, beginSeatWrite, invalidateInFlightReads, loadSeatMap],
   );
 
   return (
@@ -286,12 +396,16 @@ export default function App() {
                 const value = event.currentTarget.value;
                 setSelectedShowId(value === '' ? null : Number(value));
                 // 与场次绑定的残留一律清掉：否则页脚还显示上一场次的数据时间，
-                // 上一场次没回来的 POST 还会用「正在锁定上一个座位」挡住新场次的第一次点击。
+                // 上一场次没回来的写请求还会用「正在处理上一个座位」挡住新场次的第一次点击。
                 setLockNotice(null);
                 setLockError(null);
                 setSeatMapStale(false);
                 setRefreshedAt(null);
-                setLockingSeatId(null);
+                // 作废旧的在途写序号：旧请求收尾时 `writeSeq.current === myWriteId` 不再成立，
+                // 于是它既不清新场次的在途标记，也不会在 A→B→A 时误认领新请求。
+                writeSeq.current += 1;
+                pendingWriteRef.current = null;
+                setPendingSeatId(null);
               }}
               disabled={shows.length === 0}
             >
@@ -354,14 +468,17 @@ export default function App() {
               seats={visibleSeatMap?.seats ?? []}
               loading={seatMapLoading}
               onSelect={handleSelectSeat}
-              pendingSeatId={lockingSeatId}
+              onCancel={handleCancelSeat}
+              pendingSeatId={pendingSeatId}
             />
           </>
         ) : null}
       </main>
 
       <footer className="page__footer">
-        <span>点可选座位即锁定；页面可见时每秒自动刷新座位状态，也可手动刷新。</span>
+        <span>
+          点可选座位即锁定；点自己已锁的座位可释放；页面可见时每秒自动刷新座位状态，也可手动刷新。
+        </span>
         {refreshedAt !== null ? (
           <span>
             数据时间：{clockFormatter.format(refreshedAt)}
