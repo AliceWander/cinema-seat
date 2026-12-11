@@ -5,7 +5,7 @@ created: '2026-12-12'
 status: 'draft' # 冻结块已由人方批准；本状态仅表示 Tasks & Acceptance / Code Map 待 step-02 补齐
 route: 'dispatch'
 review_loop_iteration: 0
-baseline_commit: '8644da4'
+baseline_commit: 'd3bd434'
 context:
   - '{project-root}/AGENTS.md'
 ---
@@ -109,21 +109,84 @@ context:
 
 **推荐 A**。依据：① 本故事的验收核心是「可见性机制」（列表数据 + 健康判定），不是 UI 形态；② 3.2 才是运营界面的大头（回收 / 作废 / 退款登记），现在做 UI 大概率 3.2 返工；③ 演示录屏里 curl + `/health` 输出已经能讲清楚。**若你要求本故事就有界面**，选 C，代价是多页构建配置（约 10 行 vite config）+ 独立 bootstrap。
 
-## Code Map（草案，批准后随实现回填）
+## Code Map（调研回填，2026-12-12）
 
-- `src/ops/` — 新域：`locks.routes.ts`（工厂 `createOpsRouter({ listActiveLocks })` + 令牌中间件）、`locks.service.ts`（组装视图：remainingSeconds / expired 由这里算）。
-- `src/seat/lock.queries.ts` — 新增只读 `listActiveLocks(): Promise<ActiveLockRow[]>`（座位域出查询、ops 出视图；锁的行不跨域裸奔）。
-- `src/app.ts` — `/health` 改工厂 `createHealthRouter({ getLockSweeperStats, getOrderSweeperStats, countStaleExpiredLocks })`；`/api/ops` 挂 `createOpsRouter`；组合根绑定全部实现。
-- `src/shared/config.ts` — `operatorToken: resolveOperatorToken(process.env.OPERATOR_TOKEN)`（未配置时启动即 fail-fast，与 `DATABASE_URL` 同款处理——令牌缺失等于运营面全开，宁可起不来）。
-- `src/shared/errors.ts` — 新增 `OPERATOR_UNAUTHORIZED`（403）；`web/src/api.ts` 的 `API_ERROR_CODES` 同步（契约测试双向守）。
-- `tests/ops-locks.test.ts` — 新建：列表 / 403 / expired 标记 / 空表。
-- `tests/health.test.ts` — 新建：ok / 三种 degraded 信号 / 混合态 / 匿名可读 / 无 holderId 泄漏。
-- `tests/module-boundary.test.ts` — 新增两条：seat / order 不 import ops；ops 不通过 ORM 直接碰表（与既有契约同一手法）。
-- **反向验证计划**：① 删掉 health 的 `staleExpiredLocks > 0` 判据 → 对应用例红；② 令牌比对改宽松（前缀匹配）→ 403 用例红；③ 注入 ops 跨域 import → 边界契约红。均真跑后回退。
+**装配现状**
+- `src/app.ts:23` `createApp(): express.Express` **零参数**；`src/app.ts:29-31` 静态 `/health` 直接 `res.json({ status: 'ok' })`；router 挂在 `:35`（`createSeatMapRouter({ findPendingSeatIds })`）、`:36` `lockRouter`、`:37` `orderRouter`、`:40` `paymentRouter`、`:43` `queryRouter`，收尾 `:45` `notFoundHandler`、`:46` `errorHandler`（错误走 `serializeError`，`>=500` 打 `[api] 未预期错误`）。
+- 全仓**唯一**带注入的 router 工厂是 `src/seat/seat-map.routes.ts:25` `createSeatMapRouter(deps)`；其余 `lockRouter`(`src/seat/lock.routes.ts:6`)、`orderRouter`、`paymentRouter`、`queryRouter` 都是模块级单例。本故事的两个新工厂照 `createSeatMapRouter` 的形状写。
 
-## Open Questions（两个均已于 2026-12-12 按草案默认关闭）
+**扫描器统计（现成出口，不改内部）**
+- `src/seat/lock-sweeper.ts:372` `getLockSweeperStats(): LockSweeperStats`；类型在 `:79-92`，字段 `rounds` / `skippedTicks` / `maxConcurrentRounds` / `running: boolean` / `lastRunAt: Date | null` / `lastRunDurationMs: number | null`。
+- `src/order/order-sweeper.ts:360` `getOrderSweeperStats()`，类型 `:72-85` 与上完全同构。两者在 `src/` 下零消费者（只有两处 concurrency 测试引用）。
 
-**裁定：Q1 取 fail-fast；Q2 确认不加演示开关，degraded 演示走测试注入。** 理由与草案一致：静默全 403 会让故障看起来像令牌配错；为演示加开关与 2.2b「不做演示环境变量」同纪律。
+**座位域查询面**
+- **不存在** `lock.queries.ts`（全仓无 `*queries*`）。`src/seat/` 现有 11 个文件；最接近的现成写法是 `src/seat/seat-map.service.ts:126` **私有** `findMineSeatIds(showId, holderId)`（`prisma.lock.findMany`，`where: { holderId, showId, releasedAt: null, expiresAt: { gt: new Date() } }`，`select: { seatId }`）。
+- 跨域只读的范例：`src/order/query.service.ts:96` `findPendingSeatIds(showId, holderId): Promise<Set<number>>`（2.2b 就是经它注入的）。
+- `prisma/schema.prisma:63-76` `lock` 模型：`id` / `seatId` / `showId` / `holderId` / `expiresAt: DateTime` / `releasedAt: DateTime?`，`@@map("lock")`。偏索引三件：`lock_seat_id_show_id_active_key`（UNIQUE `(seat_id, show_id) WHERE released_at IS NULL`）、`lock_expires_at_active_idx`（`(expires_at) WHERE released_at IS NULL`，本次 stale 计数直接命中）、`lock_holder_active_idx`。
 
-1. env `OPERATOR_TOKEN` 未配置时 fail-fast 还是生成随机令牌只打日志？草案按 **fail-fast**（启动即报，与 DATABASE_URL 同款）。若你希望「没配也能起、只是 ops 接口全 403」，改 resolve 逻辑一行的事，但「静默全 403」会让故障看起来像令牌配错，偏向难排查的方向。
-2. 演示 degraded 的具体脚本（真机）：目前想定「临时把某锁 `expires_at` 手工改到过去 + 不停 sweeper 观察它 1s 内被回收 → 列表与 health 恢复 ok；停 sweeper 才看到 degraded」。若你想要更顺的演示路径再议。
+**配置与错误**
+- `src/shared/config.ts:31` `config` 是 `as const` 字面量；必填 env 的既有写法 `:19-28` `resolveDatabaseUrl(raw)`：trim 后空即 `throw new Error('DATABASE_URL 未配置：请先…，再重启服务或测试。')` —— 中文、带可执行命令。新 `resolveOperatorToken` 照抄这个形状。
+- `src/shared/errors.ts:5-65` `ErrorCodes` 常量表（非 enum），`:67` `ErrorCode` 由它派生；现有唯一 403 工厂 `:154` `notLockHolder(seatId)`。`AppError` 构造参数 `code / status / message / cause / details`。
+- `web/src/api.ts:15-47` `API_ERROR_CODES` 是逐键手抄副本，顺序与后端一致。
+
+**身份**
+- `src/shared/identity.ts`：`:13` `CLIENT_ID_HEADER`、`:11` 正则、`:31` `optionalClientId`（不合法即 null）、`:36` `requireClientId`（缺头 400、格式非法 400）。运营令牌闸**不复用**这两个函数（观众身份 ≠ 运营身份），另写。
+
+**测试惯例**
+- `tests/module-boundary.test.ts:33-41` `hits(files, pattern)` **逐行正则**扫源码并回 `文件:行号` 列表，断言 `.toEqual([])`；现有正则如 `:51` `/from\s+['"][^'"]*\/order\//`。
+- `tests/error-code-contract.test.ts:11-19` 双向：`Object.keys(API_ERROR_CODES).sort()` 等于 `Object.keys(ErrorCodes).sort()`，再逐键比值。
+- HTTP 断言统一 `supertest` + `createApp()`（`tests/seat-map.test.ts:298-305`），无 `app.listen`。
+- **既有断言会被本故事翻掉**：`tests/seat-map.test.ts:298-305` 的 `/health` 用例 `expect(response.body).toEqual({ status: 'ok' })` —— 新 body 有更多字段，这条必须改（见 Design Notes 第 4 条，属规格要求而非迁就代码）。
+
+**文档**
+- README 无「接口一览」标题；接口清单在 `## 5. 启动步骤`（`README.md:51`）下自 `:73` 起的无序列表，格式 `- 名称（Story x，FR-y）：\`METHOD /path\`，需带头 \`X-Client-Id\``，子条两空格缩进列状态码与错误码。
+
+- `src/ops/` 目前不存在。
+
+## Design Notes（实现层裁定，可评审修改）
+
+1. **时钟一律取进程时间。** `remainingSeconds` / `expired` / stale 计数全部用 `new Date()` 算，**禁止** SQL `now()`：`lock.expires_at` 是 `TIMESTAMP(3)` 无时区（`deferred-work.md` 已登记的 8 小时坑，1.3 全程用应用进程时间）。
+2. **stale 的定义与扫描器同谓词**：`released_at IS NULL AND expires_at <= now`。用 `count`，不取行；它命中 `lock_expires_at_active_idx`。
+3. **令牌比对用普通全等**（`header === config.operatorToken`），不做常量时间比较——单影院内网演示口径；缺头与错值走同一个 `operatorUnauthorized()`，响应体与文案完全一致。
+4. **`/health` 的 body 形状**：`{ status, lockSweeper: { running, lastRunAt, rounds, skippedTicks, lastRunDurationMs, maxConcurrentRounds }, orderSweeper: {...}, staleExpiredLocks }`。`lastRunAt` 为 `null` 单独视为 degraded（从未跑过），并按 ISO 字符串下发。`tests/seat-map.test.ts` 的旧断言随此更新。
+5. **degraded 判据集中在 `health.routes.ts` 一个纯函数** `evaluateHealth({ lockSweeper, orderSweeper, staleExpiredLocks, now })`，便于用假 stats 直接单测三信号与混合态，不必真启停定时器（真定时器抖动债见 `deferred-work.md`，本故事不碰）。
+6. **测试 env 不能依赖开发者本机 `.env`**：`vitest.config.ts` 的 `test.env` 注入固定 `OPERATOR_TOKEN`，否则 `config` 在模块加载期 fail-fast 会让全量套件整体变红。`.env.example` 加该键与生成指引（`node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`），本机 `.env` 补一行由人方执行。
+
+## Tasks & Acceptance
+
+**Tasks（按依赖序）**
+1. `src/shared/config.ts` — `resolveOperatorToken(raw)` + `config.operatorToken`（未配置即 throw）。
+2. `src/shared/errors.ts` — `OPERATOR_UNAUTHORIZED` 进 `ErrorCodes`；工厂 `operatorUnauthorized()`（403）。
+3. `web/src/api.ts` — `API_ERROR_CODES` 补同键同值。
+4. `src/seat/lock.queries.ts`（新建）— `listActiveLocks(now): Promise<ActiveLockRow[]>`（`releasedAt: null`，按 `expiresAt` 升序，`orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }]` 保稳定）与 `countStaleExpiredLocks(now): Promise<number>`。
+5. `src/ops/locks.service.ts`（新建）— 把行组装成视图：`remainingSeconds = Math.floor((expiresAt - now)/1000)`、`expired = expiresAt <= now`；下发 ISO 时间串。
+6. `src/ops/locks.routes.ts`（新建）— `createOpsRouter({ listActiveLocks })`：`GET /locks`，先过令牌闸再看数据；403 走 `operatorUnauthorized()`。
+7. `src/ops/health.routes.ts`（新建）— `createHealthRouter({ getLockSweeperStats, getOrderSweeperStats, countStaleExpiredLocks })` + 导出的 `evaluateHealth`；`/` 返回 200/503。
+8. `src/app.ts` — 删静态 `/health`；挂 `app.use('/api/ops', createOpsRouter({...}))` 与 `app.use('/health', createHealthRouter({...}))`（health 在 json 之前仍可用，保持 `:29` 的位置）；组合根绑定三处实现。
+9. `vitest.config.ts` — `test.env.OPERATOR_TOKEN`。
+10. 测试：`tests/ops-locks.test.ts`（新建）、`tests/health.test.ts`（新建）、`tests/module-boundary.test.ts` 加两条契约、`tests/seat-map.test.ts` 的 `/health` 断言更新。
+11. `.env.example` + `README.md`（接口段补 `/health` 与 `GET /api/ops/locks` 及其 curl，测试树计数同步）。
+
+**Acceptance（Given/When/Then）**
+- **AC1** Given 库里存在 3 把未释放锁（2 把未过期、1 把已过期），When 带正确 `X-Operator-Token` 请求 `GET /api/ops/locks`，Then 200 且 `total=3`、按 `expiresAt` 升序、过期那把 `expired=true` 且 `remainingSeconds<=0`、未过期两把 `expired=false` 且 `remainingSeconds>0`。
+- **AC2** Given 无令牌或令牌错误，When 请求 `GET /api/ops/locks`，Then 两种情况都 403 `OPERATOR_UNAUTHORIZED`，且两响应 body 逐字节相同（不泄漏令牌存在性）。
+- **AC3** Given 库中无任何未释放锁，When 带正确令牌请求列表，Then 200 `{ total: 0, locks: [] }`（不是 404）。
+- **AC4** Given 两扫描器 `running=true`、`lastRunAt` 新鲜、`staleExpiredLocks=0`，When 匿名请求 `/health`，Then 200 `status=ok`，body 含两组统计（不含 `holderId` / `seatId` 任何明细）。
+- **AC5** Given 三种失效的任一（`running=false` ／ `lastRunAt` 距今 > 3×`lockSweepIntervalMs` ／ `staleExpiredLocks>0`），When 请求 `/health`，Then 503 `status=degraded`，且 body 仍带全部统计、能分辨是哪一个 sweeper 坏了；两扫描器一好一坏时不聚合掩盖。
+- **AC6** Given `OPERATOR_TOKEN` 未配置，When 进程启动（导入 `config`），Then 立即抛错且文案含可执行的配置指引（不会以「全部 403」的形式静默降级）。
+- **AC7** Given 实现落地，When 跑 `tests/module-boundary.test.ts`，Then 新增两条契约生效：`src/seat/` 与 `src/order/` 不 import `src/ops/`；`src/ops/` 不 import `src/shared/db`（不得直接碰表）。
+- **AC8** Given 全量套件，When `npm test`（PowerShell 工具、默认 forks 池），Then 全绿且 `/health` 两条时序用例不依赖真定时器。
+
+## Spec Change Log
+
+（暂无）
+
+
+### 决策 5（原 Open Questions 1）：`OPERATOR_TOKEN` 未配置时
+
+**2026-12-12 裁定：fail-fast。** 与 `DATABASE_URL` 同款（`src/shared/config.ts:19-28` 的形状）：导入 `config` 即抛错、文案带可执行指引。否决「生成随机令牌只打日志」：静默全 403 会让令牌配错看起来像代码故障，偏难排查。
+
+### 决策 6（原 Open Questions 2）：演示 degraded 的路径
+
+**2026-12-12 裁定：不加演示开关。** 与 2.2b「不做演示环境变量」同纪律；测试直接注入假 stats 覆盖三信号，真机演示按「停 sweeper / 手工把 `expires_at` 改到过去」两种既有手段。
+
