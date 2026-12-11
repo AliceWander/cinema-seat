@@ -1,7 +1,7 @@
 # 电影票选座系统
 
 > 软件项目管理 · BMAD-Method 与多智能体敏捷开发 · 课程作业
-> 当前阶段：**第 2–3 周 · Story 1.1 / 1.2 已落地，并发锁座互斥有真库证据**
+> 当前阶段：**第 3 周 · Story 1.1–1.3 已落地，实验 A（规划深度对照）已完成并封存对照组**
 
 ## 1. 项目简介
 
@@ -21,8 +21,9 @@
 | 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
 | 方案 · 项目上下文 | ✅ 完成 | `AGENTS.md`：12 条实现规则（交付前改名为 `project-context.md`） |
 | 方案 · 冲刺规划 | ✅ 完成 | `sprint-status.yaml`：14 条故事全部 `backlog`（过程证据起点） |
-| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、Story 1.2 并发锁座、Story 1.3 到期回收（75 项测试全绿，含 N=100 并发、P95 与 1s 回收周期） |
-| 复盘与交付 | ⬜ 未开始 | — |
+| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收（10 文件 / 91 项测试全绿，含 N=100 并发、P95、1s 回收周期与进程关停顺序） |
+| 实验 A · 规划深度对照 | ✅ 完成 | X = Story 1.3（完整规划），Y = Story 1.4（仅口述需求，封存于 `experiment/baseline-Y`）；记录见 `_bmad-output/experiments/experiment-A/` |
+| 复盘与交付 | 🟡 进行中 | `retrospective.md`：度量表 + 实验 A 结论（难度相当性实测不成立） |
 
 > 本节随课程推进同步更新。仓库中未出现的产物，即代表尚未生成——不以计划代替事实。
 
@@ -32,8 +33,20 @@
 
 ## 4. AI 使用声明（必交）
 
-> 待交付前填写。需包含：使用的 AI 工具与模型版本、使用范围、关键会话记录存放路径。
-> 声明原则：如实声明不扣分；隐瞒使用按学术不端处理。
+**工具与模型**
+- 宿主：WorkBuddy；工作流：BMAD-METHOD 6.12.1（`bmm` 模块 34 个 skill，含 product-brief / prd / architecture / create-epics-and-stories / project-context / sprint-planning / build / code-review / retrospective）
+- 模型：DeepSeek-V4.1-Flash（全部会话与子代理同模型，未切换）
+
+**使用范围**
+- 全部规划产物（brief、PRD、架构脊柱、epics、`AGENTS.md`、`sprint-status.yaml`）由工作流生成、人方逐条审阅与改写；否决与实质修改记在 `decision-log.md`（40 条中 28 条属否决/实质修改）。
+- 实现：Story 1.1–1.3 的代码与测试由实现子代理写出，人方逐条裁定评审发现（每故事三轮、每轮 3–4 路并行评审）。
+- 实验 A 的对照组（Story 1.4）由**仅收到一段口述需求**的独立子代理在 `experiment/baseline-Y` 分支实现并封存，条件与结论见 `_bmad-output/experiments/experiment-A/record.md`（含混杂因素登记）。
+- 未由 AI 代做的部分：选题、范围取舍、四条 ADR 的最终选择、全部否决判定、实验设计。
+
+**关键会话记录**
+- 原始会话：`~/.workbuddy/projects/d-code-cinema-seat/*.jsonl`（本地，不入库——含大量工具调用原文）
+- 归档入口：`_bmad-output/experiments/experiment-A/`（协议 + 实测记录）、各 spec 的 `Review Triage Log`（逐条发现的处置）、`decision-log.md`（每条决策的触发与依据）
+- `docs/ai-sessions/` 为交付前的导出目录，尚未生成。
 
 ## 5. 启动步骤
 
@@ -120,13 +133,14 @@ cinema-seat/
 │   │   │   ├── architecture-overview.html ✅ 讲解文档
 │   │   │   └── .memlog.md               ✅
 │   │   └── epics.md                 ✅ 3 史诗 / 14 条故事（FR→ADR→故事→冲刺 全标注）
-│   └── implementation-artifacts/
-│       ├── sprint-status.yaml       ✅ 故事状态（交付前移到仓库根）
-│       ├── epic-1-context.md        ✅ Epic 1 上下文
-│       ├── spec-1-1-seat-map-display.md ✅ Story 1.1 规格
-│       ├── spec-1-2-seat-lock-mutex.md  ✅ Story 1.2 规格（含评审三轮发现与决策）
-│       ├── spec-1-3-lock-timeout-release.md ✅ Story 1.3 规格（到期回收，实验 A · X 组）
-│       └── deferred-work.md         ✅ 已确认但不在当前故事范围内的事项
+│   ├── implementation-artifacts/
+│   │   ├── sprint-status.yaml       ✅ 故事状态（交付前移到仓库根）
+│   │   ├── epic-1-context.md        ✅ Epic 1 上下文
+│   │   ├── spec-1-1-seat-map-display.md ✅ Story 1.1 规格
+│   │   ├── spec-1-2-seat-lock-mutex.md  ✅ Story 1.2 规格（含评审三轮发现与决策）
+│   │   ├── spec-1-3-lock-timeout-release.md ✅ Story 1.3 规格（到期回收，实验 A · X 组）
+│   │   └── deferred-work.md         ✅ 已确认但不在当前故事范围内的事项（含 1.3 消除的三条）
+│   └── experiments/experiment-A/    ✅ 实验 A：protocol.md（实验前写定）+ record.md（实测与结论）+ claims-Y.md
 ├── prisma/
 │   ├── schema.prisma        ✅ Show / Seat / Lock + SeatStatus 枚举、索引（偏唯一索引在迁移 SQL）
 │   ├── seed.ts              ✅ 确定性种子：1 场次 · 8×12=96 座（80/10/6）
@@ -155,8 +169,8 @@ cinema-seat/
 │   ├── app-lock.dom.test.tsx ✅ 轮询可见性、锁座反馈、后台失败不弹错误条（jsdom）
 │   ├── client-id.test.ts    ✅ 前端 clientId 与后端校验形状同源
 │   └── seat-contract.test.ts ✅ 座位状态枚举契约（后端 enum ↔ web 类型 ↔ CSS）
-├── decision-log.md          ✅ 人机决策日志（37 条，其中 26 条否决/实质修改）
-├── retrospective.md         ⬜ 复盘报告（待实验 A 完成）
+├── decision-log.md          ✅ 人机决策日志（40 条，其中 28 条否决/实质修改）
+├── retrospective.md         ✅ 复盘报告（度量表 + 实验 A 结论）
 └── docs/                    ⬜ 待建：ai-sessions/ 存放各工作流会话记录
 ```
 
