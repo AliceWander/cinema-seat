@@ -53,6 +53,27 @@ export const config = {
    */
   orderPaymentWindowSeconds: 300,
   /**
+   * 支付结算（`POST /api/payments/callback` 与 mock 网关）的单事务预算（毫秒）。
+   *
+   * 与 `lockSweepReleaseTimeoutMs` 同口径，同时用作三处：等待连接的 `maxWait`、事务 `timeout`、
+   * 以及事务内由 PostgreSQL 执行的 `statement_timeout`。**只有后者能真正中止一条语句**：
+   * Prisma 的 `timeout` 不会取消已经发出的语句，被行锁阻塞的 `SELECT ... FOR UPDATE`
+   * 会一直等到行锁释放，把连接与 web 端的 10s 请求预算一起耗掉（实测见
+   * `lockSweepReleaseTimeoutMs` 的注释）。取 5s 是 web 端 10s 的一半，留出回滚与回包。
+   *
+   * 被取消的语句以 SQLSTATE 57014 返回，由 `src/shared/conflicts.ts` 识别为可重试冲突 → 409。
+   */
+  settlePaymentTimeoutMs: 5_000,
+  /**
+   * 结算事务内由 PostgreSQL 执行的 `statement_timeout`（毫秒）。
+   *
+   * **必须严格小于 `settlePaymentTimeoutMs`**：两者相等时谁先到期是竞态，实测 Prisma 侧先赢
+   * （P2028 事务超时），`statement_timeout` 就形同虚设 —— 它唯一的价值是「取消语句」而不是
+   * 「拒绝提交」，只有它先到，被行锁阻塞的 `FOR UPDATE` 才会被数据库真正中止。
+   * 留 1s 差值：取消 → 回滚 → 回 409 的收尾时间。
+   */
+  settleStatementTimeoutMs: 4_000,
+  /**
    * 回收扫描周期（毫秒）：**与 `lockTtlSeconds` 是两件事** —— TTL 决定「锁能活多久」，
    * 这个值决定「到期后多久被扫到」。NFR-2 的「到期点 + 一个扫描周期内回到可选」
    * 由它负责；ADR-2 定死 1s，不做环境变量可调。

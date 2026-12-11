@@ -1,6 +1,7 @@
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
+import { config } from '../src/shared/config';
 import { prisma } from '../src/shared/db';
 
 /**
@@ -580,6 +581,124 @@ describe('脏库：座位已不在 locked（结算必须整笔回滚）', () => 
     expect(await orderStatus(orderId)).toBe('pending');
     expect(await ticketCount(orderId)).toBe(0);
     expect(await seatStatus(seatId)).toBe('available');
+  });
+});
+
+describe('脏库：票表与订单状态不一致（绝不合成成功）', () => {
+  it('订单已 paid 却没有票：success 回调 500 INTERNAL_ERROR，不凭空造票、不动座位', async () => {
+    const holder = newHolder('paid-no-ticket');
+    const showId = await newShow();
+    const seatId = await newSeat(showId);
+    const { orderId } = await newPendingOrder(showId, seatId, holder);
+
+    // 模拟外部改库：订单被直接置 paid，票却没有（正常路径下两者同一事务写入）。
+    await prisma.order.update({ where: { id: orderId }, data: { status: 'paid' } });
+
+    const response = await postCallback({ orderId, result: 'success' });
+
+    // 「已出票」的幂等成功必须回读到票；回读不到就说明账本被改脏 —— 合成 200 等于谎报票已出。
+    expect(response.status).toBe(500);
+    expect(response.body).toMatchObject({ error: { code: 'INTERNAL_ERROR' } });
+    expect(await ticketCount(orderId)).toBe(0);
+    expect(await seatStatus(seatId)).toBe('locked');
+  });
+
+  it('pending 订单下已直插一张票（撞 UNIQUE(order_id)）：整笔回滚、订单仍 pending，500 而非合成 200', async () => {
+    const holder = newHolder('dup-order-ticket');
+    const showId = await newShow();
+    const seatId = await newSeat(showId);
+    const { orderId } = await newPendingOrder(showId, seatId, holder);
+
+    // 票在、订单却 pending：票与 paid 本该同一事务写下，这种组合只可能来自外部改库。
+    await prisma.ticket.create({ data: { orderId, showId, seatId, holderId: holder } });
+
+    const response = await postCallback({ orderId, result: 'success' });
+
+    // 撞 UNIQUE(order_id) → 事务回滚 → 回读到票但订单不是 paid → 拒绝合成成功（不掩盖「钱没落账」）。
+    expect(response.status).toBe(500);
+    expect(response.body).toMatchObject({ error: { code: 'INTERNAL_ERROR' } });
+    expect(await orderStatus(orderId)).toBe('pending');
+    expect(await seatStatus(seatId)).toBe('locked');
+    expect(await ticketCount(orderId)).toBe(1);
+  });
+
+  it('同一座位已在他单出过票（撞 UNIQUE(seat_id, show_id)）：409 CONCURRENT_CONFLICT，不回滚成 200', async () => {
+    const holder = newHolder('dup-seat-ticket');
+    const showId = await newShow();
+    const seatId = await newSeat(showId);
+    const { orderId } = await newPendingOrder(showId, seatId, holder);
+
+    // 另一张订单先给同一座位出了票：真实库里被订单偏唯一索引挡住，这里直插模拟外部改库。
+    await prisma.ticket.create({
+      data: { orderId: orderId + 1_000_000, showId, seatId, holderId: 'someone-else' },
+    });
+
+    const response = await postCallback({ orderId, result: 'success' });
+
+    // 静默成功会让两张票对应同一张椅子：必须显式失败，且整笔回滚（座位回 locked、订单回 pending）。
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ error: { code: 'CONCURRENT_CONFLICT' } });
+    expect(await orderStatus(orderId)).toBe('pending');
+    expect(await seatStatus(seatId)).toBe('locked');
+    expect(await ticketCount(orderId)).toBe(0);
+  });
+});
+
+describe('结算的事务预算（statement_timeout，NFR-1）', () => {
+  it('订单行被占住时，回调在事务预算内被数据库取消并映射为 409，不会一直等下去', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const holder = newHolder('settle-blocked');
+    const showId = await newShow();
+    const seatId = await newSeat(showId);
+    const { orderId } = await newPendingOrder(showId, seatId, holder);
+
+    let markRowHeld: () => void = () => undefined;
+    const rowHeld = new Promise<void>((resolve) => {
+      markRowHeld = resolve;
+    });
+    let releaseBlocker: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+
+    // 用另一条连接占住订单行：结算事务的 `SELECT ... FOR UPDATE` 会被真正阻塞。
+    // blocker 自己的事务预算要放宽到结算预算之上，否则先过期的是它。
+    const blocker = prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "order" WHERE "id" = ${orderId} FOR UPDATE`;
+        markRowHeld();
+        await gate;
+      },
+      { maxWait: 10_000, timeout: 30_000 },
+    );
+    await rowHeld;
+
+    try {
+      const startedAt = Date.now();
+      const response = await postCallback({ orderId, result: 'success' });
+      const elapsedMs = Date.now() - startedAt;
+
+      // Prisma 的 timeout 不取消已发出的语句；没有事务内 `statement_timeout` 时，
+      // 这个请求会一直挂到 blocker 释放为止 —— 也就没有上界可断言。
+      expect(response.status).toBe(409);
+      expect(response.body).toMatchObject({ error: { code: 'CONCURRENT_CONFLICT' } });
+      expect(elapsedMs).toBeLessThan(config.settlePaymentTimeoutMs + 2_000);
+      expect(elapsedMs).toBeGreaterThanOrEqual(config.settleStatementTimeoutMs - 500);
+      // 是数据库取消语句（SQLSTATE 57014，驱动把裸查询错误包成 P2010 并把 SQLSTATE 放进 meta），
+      // 不是 Prisma 侧的事务超时（P2028）：两者都会映射为 409，但只有前者证明 `statement_timeout`
+      // 真的写进了事务。
+      const conflictWarn = warn.mock.calls.find((call) =>
+        String(call[0]).includes('settlePayment 遇到可重试冲突'),
+      );
+      expect(conflictWarn).toBeDefined();
+      expect(JSON.stringify((conflictWarn?.[2] as { meta?: unknown })?.meta)).toContain('57014');
+      expect(await orderStatus(orderId)).toBe('pending');
+      expect(await seatStatus(seatId)).toBe('locked');
+      expect(await ticketCount(orderId)).toBe(0);
+    } finally {
+      releaseBlocker();
+      await blocker;
+    }
   });
 });
 

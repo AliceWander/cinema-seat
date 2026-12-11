@@ -650,6 +650,117 @@ describe('sweepExpiredOrders：I/O 矩阵', () => {
     }
   });
 
+  it('失败订单进入跨轮退避：窗口内不再被取到，窗口到期后重试并关单', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const showId = await newShow();
+    const seatId = await newSeat(showId);
+    const { orderId } = await newPendingOrder(showId, seatId, newHolder('backoff'));
+
+    // 固定注入时钟：退避表的 `retryAt` 按它计算，才能逐值的推进而不是真等。
+    const t0 = new Date(Date.parse('2026-12-11T03:00:00.000Z'));
+    await expireOrder(orderId, new Date(t0.getTime() - 60_000));
+
+    let markRowHeld: () => void = () => undefined;
+    const rowHeld = new Promise<void>((resolve) => {
+      markRowHeld = resolve;
+    });
+    let releaseBlocker: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+
+    const blocker = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "order" WHERE "id" = ${orderId} FOR UPDATE`;
+      markRowHeld();
+      await gate;
+    });
+    await rowHeld;
+
+    try {
+      // 第一拍：行锁占住 → 关单在 statement_timeout 处被取消 → 计入 failed 并写退避表（1s）。
+      const first = await sweepExpiredOrders({ now: t0 });
+      expect(first.failed).toBeGreaterThanOrEqual(1);
+      expect(await orderStatus(orderId)).toBe('pending');
+    } finally {
+      releaseBlocker();
+      await blocker;
+    }
+
+    // 退避窗口内（t0 + 500ms < retryAt = t0 + 1s）：这一条必须不出现在批次里。
+    // 它此刻已经可被关（行锁已释放、也已过窗）—— 若还进了批次就会立刻 closed，
+    // 所以「仍是 pending」就是「确实被排除」的证据，不必依赖全局计数。
+    const inWindow = await sweepExpiredOrders({ now: new Date(t0.getTime() + 500) });
+    expect(await orderStatus(orderId)).toBe('pending');
+    expect(inWindow.failed).toBe(0);
+
+    // 窗口过后（t0 + 1.5s）重新入队并成功关单：退避是「推迟」而不是「丢弃」。
+    await sweepExpiredOrders({ now: new Date(t0.getTime() + 1_500) });
+    expect(await orderStatus(orderId)).toBe('closed');
+    expect(await closedAt(orderId)).toEqual(new Date(t0.getTime() + 1_500));
+    expect(warn.mock.calls.some((call) => String(call[0]).includes(`关闭订单 ${orderId}（`))).toBe(
+      true,
+    );
+  });
+
+  it('失败订单在同一轮内不重复取（`notIn` 去重）：去掉它，这一拍的预算会全耗在坏行上', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const showId = await newShow();
+
+    // 批大小 1：坏行排在最前（到期更早），健康行排在后面 —— 只有把坏行从下一批里排除，
+    // 健康行才轮得到。去掉 `notIn` 时坏行会被反复取到，500ms 一次的失败在 1s 预算内
+    // 就吃掉整拍，健康行永远关不掉。
+    const stuckSeatId = await newSeat(showId);
+    const { orderId: stuckOrderId } = await newPendingOrder(
+      showId,
+      stuckSeatId,
+      newHolder('dedupe-stuck'),
+    );
+    const healthySeatId = await newSeat(showId);
+    const { orderId: healthyOrderId } = await newPendingOrder(
+      showId,
+      healthySeatId,
+      newHolder('dedupe-healthy'),
+    );
+    const now = new Date();
+    await expireOrder(stuckOrderId, new Date(now.getTime() - 5_000));
+    await expireOrder(healthyOrderId, new Date(now.getTime() - 1_000));
+
+    let markRowHeld: () => void = () => undefined;
+    const rowHeld = new Promise<void>((resolve) => {
+      markRowHeld = resolve;
+    });
+    let releaseBlocker: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+
+    const blocker = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "order" WHERE "id" = ${stuckOrderId} FOR UPDATE`;
+      markRowHeld();
+      await gate;
+    });
+    await rowHeld;
+
+    try {
+      // 不注入时钟、不放宽预算：要的就是「真实 1s 预算下坏行不许独占」这个行为。
+      const summary = await sweepExpiredOrders({ limit: 1 });
+
+      expect(summary.failed).toBeGreaterThanOrEqual(1);
+      // 关键断言：坏行被排除后，同轮的下一批才轮得到健康行。
+      expect(await orderStatus(healthyOrderId)).toBe('closed');
+      expect(await seatStatus(healthySeatId)).toBe('available');
+      expect(await orderStatus(stuckOrderId)).toBe('pending');
+    } finally {
+      releaseBlocker();
+      await blocker;
+    }
+
+    // 退避表不是公共状态：健康行被关掉后它的记录已清，坏行仍留着一条（等下一次重试）。
+    expect(warn.mock.calls.some((call) => String(call[0]).includes(`关闭订单 ${stuckOrderId}（`))).toBe(
+      true,
+    );
+  });
+
   it('limit 是批大小而不是轮大小：一轮内继续取批直到排空', async () => {
     const showId = await newShow();
     const now = new Date();

@@ -2,6 +2,7 @@ import { Prisma } from '../generated/prisma/client';
 import type { OrderStatus } from '../generated/prisma/enums';
 import { transitionSeat } from '../seat/seat-state';
 import { isRetryableConflict } from '../shared/conflicts';
+import { config } from '../shared/config';
 import { prisma } from '../shared/db';
 import { concurrentConflict, internalError, orderNotFound, orderNotPayable } from '../shared/errors';
 
@@ -83,6 +84,12 @@ export async function settlePayment({
   try {
     return await prisma.$transaction(
       async (tx) => {
+        // Prisma 的 `timeout` 不取消已发出的语句：被行锁阻塞的 `FOR UPDATE` 会一直等到行锁释放。
+        // 让 PostgreSQL 在预算到点时取消它（第三个参数 true = `SET LOCAL`，只对本事务生效）。
+        // 与 `order-sweeper.ts` 的同一处写法同源 —— 那边管「关单不拖垮扫描器」，这边管
+        // 「结算不拖垮回调」：回调挂住会导致网关重复投递、连接池堆积。
+        await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(config.settleStatementTimeoutMs)}, true)`;
+
         // 1. 订单行锁 + 状态读取。`status::text`：让驱动把枚举列当普通文本返回。
         const rows = await tx.$queryRaw<LockedOrder[]>`
           SELECT "id",
@@ -160,8 +167,9 @@ export async function settlePayment({
       },
       {
         // 与下单同一组预算：都要在 web 端 10s 请求超时之内给出确定答案。
-        maxWait: 3_000,
-        timeout: 5_000,
+        // 三处同源（`maxWait` / 事务 `timeout` / 事务内 `statement_timeout`），见 config 注释。
+        maxWait: config.settlePaymentTimeoutMs,
+        timeout: config.settlePaymentTimeoutMs,
         // READ COMMITTED 是「后到者在行锁释放后重新求值」的前提（ADR-4）。
         isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
       },

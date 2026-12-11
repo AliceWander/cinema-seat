@@ -59,4 +59,10 @@ describe('config', () => {
     // 跳过的锁固定退避满上限；抛错的锁连续失败时也封顶于此值。
     expect(config.lockSweepRetryBackoffMs).toBe(30_000);
   });
+
+  it('支付结算的单事务预算钉死 5 秒（web 端 10s 的一半）', () => {
+    // 三处同源：maxWait / 事务 timeout / 事务内 statement_timeout。调大等于让回调
+    // 在行锁上多挂一会儿（网关会重投），调小会把正常的锁排队误判成冲突。
+    expect(config.settlePaymentTimeoutMs).toBe(5_000);
+  });
 });
