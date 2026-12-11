@@ -1,10 +1,16 @@
 import express, { type ErrorRequestHandler, type RequestHandler } from 'express';
+import { getOrderSweeperStats, type OrderSweeperStats } from './order/order-sweeper';
 import { orderRouter } from './order/order.routes';
 import { paymentRouter } from './order/payment.routes';
 import { queryRouter } from './order/query.routes';
 import { findPendingSeatIds } from './order/query.service';
+import { createHealthRouter } from './ops/health.routes';
+import { createOpsRouter } from './ops/locks.routes';
+import { listActiveLocks, countStaleExpiredLocks, type ActiveLockRow } from './seat/lock.queries';
+import { getLockSweeperStats, type LockSweeperStats } from './seat/lock-sweeper';
 import { lockRouter } from './seat/lock.routes';
 import { createSeatMapRouter } from './seat/seat-map.routes';
+import { config } from './shared/config';
 import { routeNotFound, serializeError } from './shared/errors';
 
 const notFoundHandler: RequestHandler = (req, _res, next) => {
@@ -19,20 +25,58 @@ const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
   res.status(status).json(body);
 };
 
-/** Express 装配：健康检查 + 座位域只读路由 + 锁座写路由 + 订单域下单/支付路由 + 订单/票查询 + 404/错误中间件。 */
-export function createApp(): express.Express {
+/**
+ * 组合根本进程注入的全部实现（Story 3.1 起 `createApp` 接受覆盖）。
+ *
+ * 为什么需要这个缝：supertest 装配的 app 从不调用 `startLockSweeper` / `startOrderSweeper`，
+ * 两个 sweeper 恒为 `running=false` —— 「健康应为 200」在 HTTP 层将不可达。测试直接传假 stats，
+ * 不启停真定时器（AC8 的「判据用例不依赖真定时器」）。
+ *
+ * 五个实现对应五条跨域只读依赖：座位图的 `pending`、两组扫描器统计、持锁列表、stale 计数。
+ */
+export interface AppDeps {
+  findPendingSeatIds: (showId: number, holderId: string) => Promise<ReadonlySet<number>>;
+  getLockSweeperStats: () => LockSweeperStats;
+  getOrderSweeperStats: () => OrderSweeperStats;
+  listActiveLocks: (now: Date) => Promise<ActiveLockRow[]>;
+  countStaleExpiredLocks: (now: Date) => Promise<number>;
+}
+
+const defaultDeps: AppDeps = {
+  findPendingSeatIds,
+  getLockSweeperStats,
+  getOrderSweeperStats,
+  listActiveLocks,
+  countStaleExpiredLocks,
+};
+
+/**
+ * Express 装配：健康检查 + 座位域只读路由 + 锁座写路由 + 订单域下单/支付路由 + 订单/票查询 +
+ * 运营只读路由 + 404/错误中间件。
+ *
+ * `overrides` 只服务测试（见 `AppDeps`）；生产调用 `createApp()` 即取全部真实实现。
+ */
+export function createApp(overrides: Partial<AppDeps> = {}): express.Express {
   const app = express();
+  const deps: AppDeps = { ...defaultDeps, ...overrides };
 
   app.disable('x-powered-by');
   app.use(express.json());
 
-  app.get('/health', (_req, res) => {
-    res.json({ status: 'ok' });
-  });
+  // 3.1：`/health` 从静态 `{status:'ok'}` 改为聚合健康（匿名可读、degraded → 503、body 无持锁明细）。
+  // 放在 `express.json()` 之后与旧位置一致：GET 没有请求体，顺序无依赖。
+  app.use(
+    '/health',
+    createHealthRouter({
+      getLockSweeperStats: deps.getLockSweeperStats,
+      getOrderSweeperStats: deps.getOrderSweeperStats,
+      countStaleExpiredLocks: deps.countStaleExpiredLocks,
+    }),
+  );
 
   // 座位图：`pending` 标记需要订单域的只读查询，**在这里绑定**（组合根是唯一允许同时依赖两域的地方，
   // 座位域自己不 import 订单域）。见 `src/seat/seat-map.routes.ts` 的 `SeatMapRouterDeps` 注释。
-  app.use(createSeatMapRouter({ findPendingSeatIds }));
+  app.use(createSeatMapRouter({ findPendingSeatIds: deps.findPendingSeatIds }));
   app.use(lockRouter);
   app.use(orderRouter);
   // 2.2：统一支付回调（无身份头）+ mock 网关发起支付（需 X-Client-Id 且校验订单归属）。
@@ -41,6 +85,16 @@ export function createApp(): express.Express {
   // 2.6：订单与票的只读列表（`GET /api/orders` / `GET /api/tickets`），身份只从 `X-Client-Id` 取，
   // 只查本人名下、no-store。放在写路由之后、404 之前：路径与写路由不重叠，顺序没有语义作用。
   app.use(queryRouter);
+
+  // 3.1：运营只读接口（`GET /api/ops/locks`）。令牌闸在路由内部，运营域自己不碰任何表 ——
+  // 取数走座位域的只读出口，由这里注入。观众路由一律不 import `src/ops/`（静态契约钉住方向）。
+  app.use(
+    '/api/ops',
+    createOpsRouter({
+      listActiveLocks: deps.listActiveLocks,
+      operatorToken: config.operatorToken,
+    }),
+  );
 
   app.use(notFoundHandler);
   app.use(errorHandler);

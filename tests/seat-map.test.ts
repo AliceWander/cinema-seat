@@ -296,10 +296,21 @@ describe('GET /api/shows', () => {
 });
 
 describe('GET /health', () => {
-  it('返回 200', async () => {
+  it('返回聚合健康体：本进程未启动扫描器 → degraded/503，body 带两组统计且无持锁明细', async () => {
+    // Story 3.1 把 `/health` 从静态 `{ status: 'ok' }` 改成聚合健康：supertest 装配的 app 从没调
+    // `startLockSweeper` / `startOrderSweeper`，两 sweeper 恒为 `running=false`，所以这里必然是
+    // degraded + 503 —— 这正好证明「失效可见」在探针层成立（判据与形状的细节见 tests/health.test.ts）。
     const response = await request(app).get('/health');
-    expect(response.status).toBe(200);
-    expect(response.body).toEqual({ status: 'ok' });
+
+    expect(response.status).toBe(503);
+    expect(response.body).toMatchObject({
+      status: 'degraded',
+      lockSweeper: { running: false },
+      orderSweeper: { running: false },
+    });
+    expect(typeof response.body.staleExpiredLocks).toBe('number');
+    // 探针匿名可读，且不下发任何持锁明细（明细只在 `/api/ops/locks`）。
+    expect(JSON.stringify(response.body)).not.toMatch(/holderId|holder_id|seatId|seat_id/);
   });
 });
 

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { config, resolveDatabaseUrl } from '../src/shared/config';
+import { describe, expect, it, vi } from 'vitest';
+import { config, resolveDatabaseUrl, resolveOperatorToken } from '../src/shared/config';
 
 describe('resolveDatabaseUrl', () => {
   it('缺失或空白时直接失败，并指出 .env.example', () => {
@@ -17,6 +17,37 @@ describe('resolveDatabaseUrl', () => {
     expect(resolveDatabaseUrl('  postgresql://u:p@localhost:5432/db  ')).toBe(
       'postgresql://u:p@localhost:5432/db',
     );
+  });
+});
+
+describe('resolveOperatorToken（Story 3.1 / 决策 5：缺失即 fail-fast）', () => {
+  it('缺失或空白时直接失败，且文案含 OPERATOR_TOKEN 与可执行指引', () => {
+    for (const raw of [undefined, '', '   ']) {
+      expect(() => resolveOperatorToken(raw)).toThrow(/OPERATOR_TOKEN 未配置/);
+    }
+    // 不能只说「没配」：要给出「复制模板 + 生成令牌」的具体动作，否则排查会止步于报错。
+    expect(() => resolveOperatorToken(undefined)).toThrow(/cp \.env\.example \.env/);
+    expect(() => resolveOperatorToken(undefined)).toThrow(/node -e/);
+  });
+
+  it('保留令牌原文（仅去首尾空白）', () => {
+    expect(resolveOperatorToken('  op-token-123  ')).toBe('op-token-123');
+  });
+
+  it('导入 config 即抛（不会退化成「服务起来了、所有运营请求静默 403」）', async () => {
+    // 复核 AC6 的后半句：fail-fast 的落点是**模块加载期**，不是第一次用令牌时。
+    // 若哪天改成「缺 env 就用空串」，全 403 会看起来像代码故障，比启动失败难查得多。
+    expect(config.operatorToken).toBe('test-operator-token');
+
+    vi.stubEnv('OPERATOR_TOKEN', '');
+    vi.resetModules();
+    try {
+      await expect(import('../src/shared/config')).rejects.toThrow(/OPERATOR_TOKEN/);
+    } finally {
+      // 恢复 env 并清模块缓存：否则本文件之后的用例会拿到「上次导入失败」的状态。
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
   });
 });
 

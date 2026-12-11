@@ -60,6 +60,13 @@ export const ErrorCodes = {
    * 必须显式失败：静默 200 会把「钱已付、票没出」埋进日志里 —— 退款记录与告警属 3.2 / 3.3。
    */
   ORDER_NOT_PAYABLE: 'ORDER_NOT_PAYABLE',
+  /**
+   * 运营接口（Story 3.1）：缺 `X-Operator-Token` 或令牌不匹配（403）。
+   * **不区分「没带」与「带错」**：两个出口共用 `operatorUnauthorized()`，响应体逐字节一致，
+   * 否则「有没有配令牌」本身会变成可探测的信息。令牌是静态配置（`config.operatorToken`），
+   * 与观众身份 `X-Client-Id` 是两套 —— 观众身份不防伪造，不能拿来当运营闸。
+   */
+  OPERATOR_UNAUTHORIZED: 'OPERATOR_UNAUTHORIZED',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -153,6 +160,21 @@ export function lockLimitExceeded(max: number): AppError {
  */
 export function notLockHolder(seatId: number): AppError {
   return new AppError(ErrorCodes.NOT_LOCK_HOLDER, 403, `座位 ${seatId} 不是由你锁定的，无法取消`);
+}
+
+/**
+ * 运营接口：令牌缺失或不匹配（403）。
+ *
+ * 同一个工厂覆盖两种输入，响应体逐字节一致 —— 「没带令牌」与「带错令牌」必须无法区分，
+ * 否则攻击者能先确认「这台机器上运营接口存在且配了令牌」，再专心猜值。
+ * 文案不提令牌的任何形状（长度 / 前缀），也不回显收到的值。
+ */
+export function operatorUnauthorized(): AppError {
+  return new AppError(
+    ErrorCodes.OPERATOR_UNAUTHORIZED,
+    403,
+    '运营令牌缺失或不匹配，无法访问运营接口',
+  );
 }
 
 /**

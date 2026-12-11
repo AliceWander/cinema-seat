@@ -27,10 +27,35 @@ export function resolveDatabaseUrl(raw: string | undefined): string {
   return url;
 }
 
-/** 端口、数据库连接串等集中于此，禁止散落魔数（AGENTS.md / ADR-2）。 */
+/**
+ * 运营令牌必须由 .env 的 OPERATOR_TOKEN 提供，不设默认值 —— 与 `resolveDatabaseUrl` 同款 fail-fast。
+ *
+ * 这里**不生成随机令牌**：那样「忘了配」会表现成「所有运营请求 403」，让配置错误看起来像代码故障。
+ * 导入即抛错，文案带可执行命令；令牌本身不进库、不落日志、不进响应体。
+ */
+export function resolveOperatorToken(raw: string | undefined): string {
+  const token = raw?.trim();
+  if (token === undefined || token === '') {
+    throw new Error(
+      'OPERATOR_TOKEN 未配置：请先执行 `cp .env.example .env`（Windows 用 `copy .env.example .env`），' +
+        '为 OPERATOR_TOKEN 生成一个令牌（`node -e "console.log(crypto.randomUUID())"`）并填入，' +
+        '再重启服务或测试。',
+    );
+  }
+  return token;
+}
+
+/** 端口、数据库连接串、运营令牌等集中于此，禁止散落魔数（AGENTS.md / ADR-2）。 */
 export const config = {
   port: resolvePort(process.env.PORT),
   databaseUrl: resolveDatabaseUrl(process.env.DATABASE_URL),
+  /**
+   * 运营接口（`GET /api/ops/locks`）的静态令牌：请求头 `X-Operator-Token` 必须与它**全等**。
+   *
+   * 3.1 的裁定是「单运营账号 = 一个静态令牌」（3.2 的强制回收复用同一道闸）：观众身份走
+   * `X-Client-Id` 且不防伪造，运营视角必须另立一套，否则清掉 localStorage 换个 id 就能看到全量持锁。
+   */
+  operatorToken: resolveOperatorToken(process.env.OPERATOR_TOKEN),
   /**
    * 锁 TTL（秒）：锁能活多久。ADR-2 定死 120，不做环境变量可调。
    * 注意与「回收时延」是两件事：到期后座位多久回到可选，由扫描周期决定（1.3，周期 1s，

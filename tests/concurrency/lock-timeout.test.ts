@@ -1184,7 +1184,18 @@ describe('周期调度（startLockSweeper / stopLockSweeper）', () => {
 
     try {
       await waitFor(
-        async () => (await fetch(`http://127.0.0.1:${port}/health`)).ok,
+        // Story 3.1：`/health` 不再是静态 200 —— 库里若有「过期未回收」的锁（本文件前面几组用例
+        // 正是造这种行）它会回 503。就绪判据因此改成「拿到任意 HTTP 响应」：200 / 503 都算进程已起，
+        // 只有连不上才继续等。仍用 `.ok` 会让这条在 20s 后超时，且报错指向「server 没起」——
+        // 方向完全错了。
+        async () => {
+          try {
+            await fetch(`http://127.0.0.1:${port}/health`);
+            return true;
+          } catch {
+            return false;
+          }
+        },
         20_000,
         `server 未在 20s 内就绪：\n${output}`,
       );
@@ -1215,6 +1226,8 @@ describe('周期调度（startLockSweeper / stopLockSweeper）', () => {
     await waitFor(
       async () => {
         try {
+          // 这里只关心「端口还在不在听」：`/health` 在关停中途会因扫描器已停而回 503，
+          // 503 也说明进程还在监听，所以判据是「fetch 抛没抛」而不是状态码（Story 3.1）。
           await fetch(`http://127.0.0.1:${port}/health`);
           return false;
         } catch {

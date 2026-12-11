@@ -181,3 +181,16 @@
   summary: 支付面板开着时切换场次，面板仍是原场次的订单，座位图已换成新场次；`paid` 文案「座位图上这一格已变为已售」指向一个不存在的格。
   evidence: 面板是**订单级**对象（`PayPanelState.order` 自带 `showId`），场次是**页面级**选择（`selectedShowId`），两者没有约束关系。可选的三种处置：① 切场次即收起面板（最省事，但用户会失去「先去看看别场再回来付」的能力）② 切场次时若面板属于别场，在面板上标注「这单属于 XX 场次」并禁止「继续选座」的误导 ③ 面板固定在订单场次、切换场次时提示「你有未支付订单」。三者的取舍取决于「一次只买一场还是可以并行」这个产品问题，本故事 AC 未覆盖，**建议与「我的票」列表页一起设计**（那页天然要回答「跨场次的订单怎么组织」）。
   evidence_2: 现状不会产生错误数据：支付仍打到正确的 `orderId`，座位图刷新用的也是 `order.showId`（`handlePay` 的 404 分支与成功分支都显式传 `order.showId`），受影响的只是文案指向与视觉一致性。
+
+## Deferred from: 3.1 锁座实时监控（2026-12-12）
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-1-lock-monitoring.md`
+  status: open（留给 3.3 一并理顺）
+  summary: 扫描器**整轮查询抛错**时 `lastRunAt` 与 `rounds` 仍会刷新（`lock-sweeper.ts` / `order-sweeper.ts` 的 `finally` 语义是「进程还在扫」），于是一个「每拍都失败」的 sweeper 在 `/health` 里表现为 `running=true` 且 `lastRunAt` 新鲜 —— 判据①②都看不见它。
+  evidence: 3.1 的冻结块 `Never` 第二条禁止改两个扫描器的内部判定（只许读它们已有的 stats 出口），所以本故事不修。可见的只剩症状侧：若整轮查询一直失败，到期锁不被回收 → 超过 2 个周期后判据③（staleExpiredLocks）会 degraded。判据②要能看见「轮在但不出活」，需要一个**只增不改语义**的新 stats 字段（例如 `lastErrorAt` / 连续失败轮数），那是扫描器的改动 + 新规格。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-1-lock-monitoring.md`
+  status: open（3.3 对账告警时一并处理）
+  summary: `/health` 里 `countStaleExpiredLocks` 的 DB 查询失败落 **500**（`serializeError` 的兜底），不是 503 degraded —— 探针能判坏（「非 200 即坏」），但 500 与 503 的语义在本接口混用。
+  evidence: 冻结块把 degraded 的判据限死在三个可观测信号，吞错转 503 属于越界（Design Note 9 的裁定）。副作用是每拍都会打一条 `[api] 未预期错误`，日志噪音在库故障期间会持续放大。理顺方式有两条（需人方裁定）：① 允许「查询失败」成为第四个判据并映射成 503；② 保持 500，但在探针文档里写明「500 与 503 都算不健康，503 才代表『进程活着但任务没在干活』」。
+

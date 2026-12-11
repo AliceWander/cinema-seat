@@ -53,6 +53,29 @@ const IMPORTS_ORDER_DOMAIN = /from\s+['"][^'"]*\/order\//;
 // 上面那条完全看不见。既然后果一样（依赖方向反了），就一样要拦。
 const IMPORTS_ORDER_DOMAIN_DYNAMIC = /import\s*\(\s*['"][^'"]*\/order\//;
 const SHOW_VIA_RAW_SQL = /(?:FROM|JOIN|UPDATE|INTO)\s+"show"/i;
+// Story 3.1：运营域的依赖方向。座位域 / 订单域一律不 import `src/ops/`（观众路由不该认识运营读出口），
+// 运营域不 import `src/shared/db`（不直接碰 lock / seat / order 表），
+// 也不 import 座位域 / 订单域的实现（只允许 `import type`，取数由组合根注入）。
+const IMPORTS_OPS_DOMAIN = /from\s+['"][^'"]*\/ops\//;
+const IMPORTS_OPS_DOMAIN_DYNAMIC = /import\s*\(\s*['"][^'"]*\/ops\//;
+const IMPORTS_SHARED_DB = /from\s+['"][^'"]*\/shared\/db['"]/;
+const IMPORTS_SHARED_DB_DYNAMIC = /import\s*\(\s*['"][^'"]*\/shared\/db['"]/;
+const IMPORTS_SEAT_OR_ORDER_DOMAIN = /from\s+['"][^'"]*\/(?:seat|order)\//;
+const IMPORTS_SEAT_OR_ORDER_DOMAIN_DYNAMIC = /import\s*\(\s*['"][^'"]*\/(?:seat|order)\//;
+
+/**
+ * 去掉 `import type ... from '...';` 语句后的源码（行数不变，`hits` 的报错行号仍准）。
+ *
+ * 为什么需要：3.1 允许运营域**只拿类型**（`ActiveLockRow` / sweeper stats）—— 类型在编译后被擦除，
+ * 不构成运行时依赖。而 `from '../seat/lock.queries'` 这行文本与值导入长得一模一样，正则单看
+ * `from` 分不出来，所以先按语句把纯类型导入整段抹掉（`[^;]*?` 跨行，单行 / 多行写法都覆盖）。
+ */
+function withoutTypeOnlyImports(text: string): string {
+  return text.replace(
+    /import\s+type\s[\s\S]*?from\s+['"][^'"]+['"];?/g,
+    (match) => '\n'.repeat(match.split('\n').length - 1),
+  );
+}
 
 describe('表所有权（AGENTS.md：禁止跨模块直接读写对方的表）', () => {
   it('订单域不通过 ORM 访问 seat 表 —— 要座位状态就问 `src/seat/seat-status.ts`', () => {
@@ -103,5 +126,47 @@ describe('表所有权（AGENTS.md：禁止跨模块直接读写对方的表）'
 
     expect(found, `订单域对 seat 表出现了第二处裸 SQL：\n${found.join('\n')}`).toHaveLength(1);
     expect(found[0]).toContain('src/order/order.service.ts');
+  });
+});
+
+/**
+ * Story 3.1：运营域的边界（AC7）。
+ *
+ * 与上面两组同手法：这些越界**照样能跑**，只是把「表只归 owner」「依赖方向单向」这两条前提
+ * 悄悄复制成第二份。运营接口的第一个故事正是最容易破例的时刻（监控想看全量锁，直接 `findMany`
+ * 最省事），所以域一建起来就把方向钉住。
+ */
+describe('运营域边界（Story 3.1：ops 只读、只靠组合根注入）', () => {
+  it('座位域与订单域都不 import 运营域 —— 观众路径不该认识运营读出口', () => {
+    // 两路语法都写：静态 `from` 与动态 `import(`（同 2.2b 的踩坑记录，见上方 `IMPORTS_ORDER_DOMAIN_DYNAMIC`）。
+    for (const module of ['seat', 'order']) {
+      const found = hits(readModule(module), IMPORTS_OPS_DOMAIN).concat(
+        hits(readModule(module), IMPORTS_OPS_DOMAIN_DYNAMIC),
+      );
+      expect(found, `${module} 域 import 了运营域：\n${found.join('\n')}`).toEqual([]);
+    }
+  });
+
+  it('运营域不 import `src/shared/db` —— 禁止直接碰 lock / seat / order 表', () => {
+    const found = hits(readModule('ops'), IMPORTS_SHARED_DB).concat(
+      hits(readModule('ops'), IMPORTS_SHARED_DB_DYNAMIC),
+    );
+    expect(found, `运营域绕过了组合根直接拿 ORM：\n${found.join('\n')}`).toEqual([]);
+  });
+
+  it('运营域只允许 `import type` 依赖座位域 / 订单域 —— 取数实现由组合根注入', () => {
+    // 先抹掉纯类型导入再扫：类型被编译期擦除，不构成运行时依赖（`ActiveLockRow` 就是这么用的）。
+    const files = readModule('ops').map((file) => ({
+      path: file.path,
+      text: withoutTypeOnlyImports(file.text),
+    }));
+
+    const found = hits(files, IMPORTS_SEAT_OR_ORDER_DOMAIN).concat(
+      hits(readModule('ops'), IMPORTS_SEAT_OR_ORDER_DOMAIN_DYNAMIC),
+    );
+    expect(
+      found,
+      `运营域 import 了座位域 / 订单域的实现（只允许 \`import type\`）：\n${found.join('\n')}`,
+    ).toEqual([]);
   });
 });

@@ -5,7 +5,7 @@ created: '2026-12-12'
 status: 'in-progress'
 route: 'dispatch'
 review_loop_iteration: 0
-baseline_commit: '7c9f211'
+baseline_commit: 'f9e9120'
 context:
   - '{project-root}/AGENTS.md'
 ---

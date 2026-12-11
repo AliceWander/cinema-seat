@@ -21,7 +21,7 @@
 | 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
 | 方案 · 项目上下文 | ✅ 完成 | `AGENTS.md`：12 条实现规则（交付前改名为 `project-context.md`） |
 | 方案 · 冲刺规划 | ✅ 完成 | `sprint-status.yaml`：14 条故事，过程状态见该文件（过程证据起点） |
-| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收、1.4 主动取消 + 1.4b 界面接入、1.5 持锁上限、2.1 由持锁座位下单、2.2 模拟支付网关与统一回调、2.5 订单超时自动关单、2.6 订单与票查询（仅后端）、2.2b 支付页（界面接入：下单 → 模拟支付 → 三态回显 + 座位图 `pending` 合并）（18 文件 / 290 项测试全绿，含 N=100 并发、8 并发限购、P95、1s 回收周期、接管后不被回收、同座并发两单、进程关停顺序、支付回调 N≥3 重放与并发同单、脏座位结算回滚、脏票表三态（已付无票 / 撞 `UNIQUE (order_id)` / 撞 `UNIQUE (seat_id, show_id)`）、结算事务预算的语句取消、超时关单 ≤5s、关单退避与同轮去重、「回调 / 关单恰一方赢」、网关 `timeout` → 关单的跨故事接缝、订单/票查询的他人数据不可见与越界分页 400、表所有权的静态边界契约、支付页三态与失败分支措辞、超时「不自行判定已关闭」、刷新恢复、待支付座位可点、`pending` 与 `mine` 各答一个问题） |
+| 实施 · 源码与测试 | 🟡 进行中 | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收、1.4 主动取消 + 1.4b 界面接入、1.5 持锁上限、2.1 由持锁座位下单、2.2 模拟支付网关与统一回调、2.5 订单超时自动关单、2.6 订单与票查询（仅后端）、2.2b 支付页（界面接入：下单 → 模拟支付 → 三态回显 + 座位图 `pending` 合并）、3.1 锁座实时监控（持锁列表 + 聚合健康，仅后端）（20 文件 / 317 项测试全绿，含 N=100 并发、8 并发限购、P95、1s 回收周期、接管后不被回收、同座并发两单、进程关停顺序、支付回调 N≥3 重放与并发同单、脏座位结算回滚、脏票表三态（已付无票 / 撞 `UNIQUE (order_id)` / 撞 `UNIQUE (seat_id, show_id)`）、结算事务预算的语句取消、超时关单 ≤5s、关单退避与同轮去重、「回调 / 关单恰一方赢」、网关 `timeout` → 关单的跨故事接缝、订单/票查询的他人数据不可见与越界分页 400、表所有权的静态边界契约（含运营域方向）、支付页三态与失败分支措辞、超时「不自行判定已关闭」、刷新恢复、待支付座位可点、`pending` 与 `mine` 各答一个问题、运营令牌 403 同码同文案、`remainingSeconds` 的 500ms 边界、`/health` 三条 degraded 判据与 4 周期 / 2 周期容差） |
 | 实验 A · 规划深度对照 | ✅ 完成 | X = Story 1.3（完整规划），Y = Story 1.4（仅口述需求，封存于 `experiment/baseline-Y`）；记录见 `_bmad-output/experiments/experiment-A/`。实验结束后 Y 的实现原样合入 main（`3be13ea`） |
 | 复盘与交付 | 🟡 进行中 | `retrospective.md`：度量表 + 实验 A 结论（难度相当性实测不成立） |
 
@@ -59,18 +59,21 @@ createdb -h localhost -U postgres cinema_seat
 # 2. 安装依赖（postinstall 会自动执行 prisma generate）
 npm install
 
-# 3. 配置连接串：复制模板后按需修改（Windows 用 copy .env.example .env）
+# 3. 配置连接串与运营令牌：复制模板后按需修改（Windows 用 copy .env.example .env）
 cp .env.example .env
 
-# 4. 迁移 + 确定性种子（1 场次 · 8×12=96 座 · available 80 / locked 10 / sold 6）
+# 4. 生成运营令牌并填进 .env 的 OPERATOR_TOKEN（Story 3.1：缺失时服务与测试都在导入阶段直接失败）
+node -e "console.log(crypto.randomUUID())"
+
+# 5. 迁移 + 确定性种子（1 场次 · 8×12=96 座 · available 80 / locked 10 / sold 6）
 npm run db:migrate
 npm run db:seed
 
-# 5. 启动：Express(3000) + Vite(5173)
+# 6. 启动：Express(3000) + Vite(5173)
 npm run dev
 ```
 
-- 健康检查：`curl -s -o /dev/null -w "%{http_code}" localhost:3000/health` → `200`
+- 健康检查（Story 3.1 起是聚合健康，不是静态 200）：`curl -sf localhost:3000/health` → `200` 且 `status=ok`；两个扫描器任一停摆 / 停摆超过 4 个周期 / 有「过期超过 2 个周期仍未回收」的锁 → **503** `status=degraded`（body 仍带两组统计，能看出是哪一组坏了）。探针匿名可读、不含任何持锁明细
 - 选座页：<http://localhost:5173>（`/api` 由 Vite 代理到 Express）
 - 只读接口：`GET /api/shows`、`GET /api/shows/:showId/seats`、`GET /api/orders`、`GET /api/tickets`（后两个需 `X-Client-Id`）
   - 座位图的 `X-Client-Id` 是**可选头**：带上时每个座位多一个 `mine: boolean`（「这把有效锁是不是你的」，取消入口的唯一依据）；缺头或头格式非法一律按匿名处理、`mine` 全 false、**仍返回 200**（不 400，1.1 的公开读契约不变）
@@ -122,6 +125,11 @@ npm run dev
   - 座位图 DTO 新增 `pending: boolean`（本人待支付订单覆盖这格），与 `mine` 分开：`mine=true` 才能「取消」、`pending=true` 才能「去支付」—— 订单接管会置位 `lock.released_at`，所以待支付的座位必然 `mine=false`，合成一个布尔就会给出「可取消但取消必得 409」的按钮
   - 跨域合并在**组合根**：`createSeatMapRouter({ findPendingSeatIds })` 由 `src/app.ts` 绑定订单域实现，`src/seat/` 不 import `src/order/`（`tests/module-boundary.test.ts` 守着）
   - 未做（不在 2.2b 范围）：「我的票」完整列表页（只显示刚出的那一张）、分享支付链接、把支付窗口做成可调参数
+- 运营持锁监控（Story 3.1，FR-12）：`GET /api/ops/locks`，**只认请求头 `X-Operator-Token`**（与 `.env` 的 `OPERATOR_TOKEN` 全等）
+  - 200 `{ total, locks: [{ id, showId, seatId, holderId, expiresAt, remainingSeconds, expired }] }`：全部**未释放**的锁（`released_at IS NULL`），按 `expiresAt` 升序（最先过期 / 最可能卡死的排最前）；`remainingSeconds` / `expired` 由服务端按进程时间算好下发（客户端不算）；响应带 `Cache-Control: no-store`（含全量 `holderId`）
+  - 403 `OPERATOR_UNAUTHORIZED`：缺头与错令牌**同码同文案、逐字节一致**（不泄漏「令牌存在性」）。运营身份与观众身份 `X-Client-Id` 是两套，不复用
+  - `expired: true` 即「已过期但扫描器还没回收」的可见形态：扫描器正常时这种行存活 ≤1s，长期存在就是「卡死」。本接口只读，强制回收属 3.2
+  - 不做分页：持锁上限 = `maxLocksPerHolder × 座位数`，课程规模下无界增长不可达（1.2 评审已裁）
 - 独立启动：`npm run dev:api` / `npm run dev:web`；测试 `npm test`（需库可达，缺失表或未应用迁移时自动补迁移）；类型检查 `npm run typecheck`
 
 **查询接口（2.6）用 curl 演示**（服务先 `npm run dev:api`；`demo-holder-001` 是 8–64 位 `[A-Za-z0-9_-]` 的合法头，换成任意同形状的值即是另一个「人」）：
@@ -150,11 +158,36 @@ curl -s -o /dev/null -w "%{http_code}\n" "localhost:3000/api/orders?page_size=10
 curl -s -o /dev/null -w "%{http_code}\n" "localhost:3000/api/tickets?status=paid" -H "X-Client-Id: demo-holder-001"
 ```
 
+**运营监控（3.1）用 curl 演示**（服务先 `npm run dev:api`，`OPERATOR_TOKEN` 填 `.env` 里的值；本故事按决策 4 只交付 API，无运营 UI）：
+
+```bash
+# 先真锁 2–3 把（种子的 seat.status='locked' 不写账本，所以刚种完库时列表必然是 total:0）
+curl -s -X POST localhost:3000/api/shows/1/seats/1/lock -H "X-Client-Id: demo-holder-001"
+curl -s -X POST localhost:3000/api/shows/1/seats/2/lock -H "X-Client-Id: demo-holder-001"
+
+# 持锁列表：按 expiresAt 升序，每把带剩余秒数与 expired 标记
+curl -s localhost:3000/api/ops/locks -H "X-Operator-Token: $OPERATOR_TOKEN"
+# → {"total":2,"locks":[
+#      {"id":1,"showId":1,"seatId":1,"holderId":"demo-holder-001",
+#       "expiresAt":"2026-12-12T03:04:05.000Z","remainingSeconds":117,"expired":false}, … ]}
+
+# 无令牌 / 错令牌：同一个 403，响应体逐字节相同
+curl -s -o /dev/null -w "%{http_code}\n" localhost:3000/api/ops/locks                      # 403
+curl -s localhost:3000/api/ops/locks -H "X-Operator-Token: wrong"                          # 403 OPERATOR_UNAUTHORIZED
+
+# 制造 degraded 的两种既有手段（不加演示开关）：
+#   a) 停掉扫描器（kill 进程 / 在测试里不 startLockSweeper）→ body 里对应组 running=false
+#   b) 手工把一把锁的 expires_at 改到过去且不释放 → 超过 2 个周期仍未回收 → staleExpiredLocks>0
+# 两种都让 `/health` 变 503 degraded，而 body 仍带全部统计（探针能看出差在哪）。
+```
+
 `DATABASE_URL` 没有默认值：缺失或空白时，服务与测试都在导入阶段直接失败，并提示执行 `cp .env.example .env`（`.env` 不入库）。唯一宽容的点是 `prisma generate` —— `postinstall` 早于 `cp .env`，而生成不需要真库；`migrate` / `db seed` 仍会自己要求真实连接串（这条不对称是有意的，见 `prisma.config.ts`）。数据库不可达时接口直接失败，不使用 mock/SQLite 顶替。
+
+`OPERATOR_TOKEN` 与 `DATABASE_URL` 同口径：缺失或空白时**导入 `config` 即抛错**（文案带生成命令），不做「生成随机令牌只打日志」——后者会让「令牌配错」看起来像代码故障。`vitest.config.ts` 顶层给了测试默认值 `test-operator-token`（`??=`，本机 `.env` 有真值时不覆盖）。
 
 **用界面演示支付页**（`npm run dev`，浏览器打开 Vite 端口）：选一个可选座位 → 座位变「已锁」并出现「A3 已锁定 · 去支付」→ 点「去支付」→ 面板显示座位 / 场次 / ¥45.00 / 倒计时 → 点「模拟支付成功」→ 面板显示票号、座位图上这一格变「已售」；改点「模拟支付失败」则座位回到可选、文案是「支付失败，座位已释放」。下单后**先不付、直接刷新页面**，会自动回到那笔订单的支付面板；把这笔订单「稍后支付」收起后，那个座位仍是可点的「待支付」格，不是「他人锁定」。
 
-当前故事（1.1–1.5 + 1.4b + 2.1 + 2.2 + 2.2b + 2.5·仅后端 + 2.6·仅后端）已能点选可选座位锁座：成功后座位立即置灰、409 `SEAT_NOT_AVAILABLE` 显示「已被选择」、409 `LOCK_LIMIT_EXCEEDED` 显示「你已锁定 4 个座位」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。同一 `clientId` 同时最多 4 把有效锁（FR-5，`config.maxLocksPerHolder`）；名额只按「未取消且未到期」计数，且由事务级 advisory 锁按 holder 串行化，并发下不会超发。锁 TTL=120s，到期后由进程内 1s 周期扫描器自动回收（`src/seat/lock-sweeper.ts`，ADR-2）：座位回到 `available`、账本置 `released_at`；座位已售或本就空闲时只清账本、不改座位状态。订单侧的 1s 关单扫描（`src/order/order-sweeper.ts`，2.5）同进程运行：`pending` 订单满 300s 后约 1s 内变 `closed`、座位回 `available`。
+当前故事（1.1–1.5 + 1.4b + 2.1 + 2.2 + 2.2b + 2.5·仅后端 + 2.6·仅后端 + 3.1·仅后端）已能点选可选座位锁座：成功后座位立即置灰、409 `SEAT_NOT_AVAILABLE` 显示「已被选择」、409 `LOCK_LIMIT_EXCEEDED` 显示「你已锁定 4 个座位」；页面可见时每秒轮询座位图，另一浏览器的锁约 1s 内可见。同一 `clientId` 同时最多 4 把有效锁（FR-5，`config.maxLocksPerHolder`）；名额只按「未取消且未到期」计数，且由事务级 advisory 锁按 holder 串行化，并发下不会超发。锁 TTL=120s，到期后由进程内 1s 周期扫描器自动回收（`src/seat/lock-sweeper.ts`，ADR-2）：座位回到 `available`、账本置 `released_at`；座位已售或本就空闲时只清账本、不改座位状态。订单侧的 1s 关单扫描（`src/order/order-sweeper.ts`，2.5）同进程运行：`pending` 订单满 300s 后约 1s 内变 `closed`、座位回 `available`。
 
 **下单（2.1）**：`POST /api/shows/:showId/seats/:seatId/orders` 把「我锁住的座位」变成 300s 的 `pending` 订单。接管是**原子**的：同一事务里座位 `FOR UPDATE` 校验 → 账本条件更新置 `released_at` → 插订单，任一步失败整笔回滚（不会留下「锁已接管、订单不存在」）。接管后座位仍 `locked`、计时权交给订单支付窗口，1.3 的扫描器不再回收这条锁 —— 这就是 ADR-2 说的「锁 TTL 让位于订单支付窗口」，此前 1.x 里「锁到期即被回收、锁住的座位永远变不成订单」的断点由此接上。本故事没有前端入口（支付页属 2.2b），只能 curl 调用。
 
@@ -162,6 +195,8 @@ curl -s -o /dev/null -w "%{http_code}\n" "localhost:3000/api/tickets?status=paid
 
 **超时关单（2.5）**：`src/order/order-sweeper.ts` 是订单域的 1s 周期扫描器，与 1.3 的 `lock-sweeper` **同构**（周期 / 批大小 / 单条事务预算 / 退避全部沿用 `config.lockSweep*`，不新造参数；重入保护与关停等在途轮同口径），只换选取集合与出口：谓词是 `status = 'pending' AND expires_at <= now`（只看时间会把「越窗但 2.2 已出票」的 `paid` 订单改错，所以状态与时间必须同时写在 `WHERE` 里）。每条一事务、顺序固定**先订单行（条件更新 `pending → closed`，影响 1 行才算赢）后座位**（`locked → available`，走 `releaseLockedSeat`）：订单行是它与 2.2 结算的唯一同步点（2.2 用 `FOR UPDATE`，这里用条件更新，在同一行锁上排队，后到者命中 0 行即放弃 —— 回调与关单**恰一方赢**）。座位已不在 `locked`（已售 / 已取消 / 已删）时**只关单、不动座位并 warn**：关单是这条订单的唯一出口，不能因为脏座位把订单永远卡在 `pending`；留下的残余态是「订单 `closed`、座位停在原状态」，且这把锁的 `released_at` 已被 2.1 置位，1.3 的回收与取消都不会再碰它 —— 要复原只能按手工释放那一段改库。它**不写 `lock` 表** —— `released_at` 是 2.1 的接管痕迹，碰它等于把「已接管」改回「被释放」。时效分两层：矩阵逐条用注入时钟（`sweepExpiredOrders({ now })`）造「已过窗 / 未到窗」，不真等 300s；端到端那条把支付窗口改成 1.2s 再靠真 1s 定时器，实测「到期后一个周期 + 500ms 抖动」内关单（≤5s 的上界由它覆盖）。**关单时刻落库**（`order.closed_at`，写注入的扫描时钟，值可逐值比对）：2.2 的 fail 回调是第二个写入点，两处都写才不漏统计；`paid` 不写该列。NFR-2 的「≤5s」因此不只在测试内成立，生产库可回看每单何时离开 `pending`。**时效不是无条件承诺**：单批 100 条、单轮预算 1s，同一拍到期的订单超过这一批时，剩余部分留给下一拍（`hasMore`），突发积压会顺延若干拍，只在「每拍到期量 ≤ 批大小」时才是「到期点 + 一个周期」。
 未做（不在 2.5 范围）：支付页 UI（2.2b）、退款记录与告警（3.2 / 3.3）、运营强制回收（3.1）；订单与票查询见 2.6。
+
+**锁座实时监控（3.1，纯读）**：此前两个扫描器在后台安静地跑、没有任何入口能看到它们活着（1.3 评审 #68 与 2.5 评审 defer #11 都把「挂 /health」顺延到这里），本故事补上两件事。① `GET /api/ops/locks`（新 `src/ops/` 域的第一个路由）返回全部 `released_at IS NULL` 的锁，按 `expiresAt` 升序、每把带服务端算出的 `remainingSeconds` 与服务端判定的 `expired`；`expired=true` 就是「已过期但扫描器还没回收」的可见形态 —— 扫描器正常时这种行存活 ≤1s，长期存在即卡死。运营身份是一个静态令牌（`OPERATOR_TOKEN`，请求头 `X-Operator-Token` 全等比对），缺头与错值走同一个 403 `OPERATOR_UNAUTHORIZED`、响应逐字节一致；观众身份 `X-Client-Id` 不防伪造，**故意不复用**。② `/health` 从静态 `{status:'ok'}` 升级为聚合健康：`status: ok | degraded`（ok → 200、degraded → **503**，`curl -sf` 直接可判），body 带两个 sweeper 的现成 stats（`rounds` / `skippedTicks` / `maxConcurrentRounds` / `running` / `lastRunAt` / `lastRunDurationMs`）与「已过期仍未回收的锁数」。degraded 判据只有三个可观测信号：任一 sweeper `running=false`、`lastRunAt` 距今超过 4 个扫描周期（慢库一轮 ≈2.5s + 拍间 1s，3s 会误判「忙」为「死」）、存在 `expires_at <= now - 2 × lockSweepIntervalMs` 且未释放的锁（2 个周期容差，否则每把锁正常到期都会把探针打成 503）。三条并列判定、不聚合掩盖：一好一坏时 body 里仍看得出是哪一组坏了。`/health` 匿名可读且**不含** `holderId` / 座位号；DB 查询失败照常 500（不伪装成 503，探针「非 200 即坏」同样成立）。依赖方向照 2.2b 的工厂模式：`src/ops/` 只拿座位域的**类型**，取数实现由 `src/app.ts` 注入；`createApp(overrides)` 因此留了注入缝，测试用假 stats 就能走到 200 / 503，不启停真定时器。**不做强制回收（3.2）、不做对账告警（3.3）、不做运营 UI（决策 4：API + curl 演示）。**
 
 **用 curl 演示六步**（success / 幂等重放 / 方向相斥 / timeout / fail / 超时关单；服务先 `npm run dev:api`；`$SHOW` 与四个**互不相同的未售座位** `$SEAT` / `$SEAT2` / `$SEAT3` / `$SEAT4` 换成真实值，`$ORDER` / `$ORDER2` / `$ORDER3` / `$ORDER4` 是各自下单响应里的 `order.id`。一张订单只能演一个方向，第 4 / 5 / 6 步要换一个**未售**座位置新走一遍第 0 步 —— 第 0 步的 `$SEAT` 在 success 之后已经是 `sold`，再锁必 409）：
 
@@ -242,7 +277,7 @@ COMMIT;
 ```
 cinema-seat/
 ├── .gitignore
-├── .env.example             ✅ DATABASE_URL / PORT 模板（.env 不入库）
+├── .env.example             ✅ DATABASE_URL / PORT / OPERATOR_TOKEN 模板（.env 不入库）
 ├── AGENTS.md                ✅ 智能体规则书（12 条实现规则，交付前改名为 project-context.md）
 ├── README.md
 ├── package.json             ✅ scripts：dev / dev:api / dev:web / test / typecheck / db:migrate / db:seed
@@ -286,12 +321,12 @@ cinema-seat/
 │   ├── seed.ts              ✅ 确定性种子：1 场次（票价 4500 分）· 8×12=96 座（80/10/6）
 │   └── migrations/          ✅ 迁移 SQL（偏唯一索引 `UNIQUE (seat_id, show_id) WHERE released_at IS NULL` + 到期扫描偏索引 `(expires_at) WHERE released_at IS NULL` + 按人计数偏索引 `(holder_id) WHERE released_at IS NULL` + 订单偏唯一索引 `UNIQUE (seat_id, show_id) WHERE status <> 'closed'` + 订单普通索引 `(holder_id, status)` 与 `(status, expires_at)`（后者正是关单扫描的 WHERE 形状）+ 票表全量唯一 `UNIQUE (order_id)` / `UNIQUE (seat_id, show_id)` 与查票普通索引 `(holder_id)`）
 ├── src/                     ✅ 应用源码（模块化单体）
-│   ├── app.ts               # Express 装配：/health、座位域路由、订单域路由（含支付回调）、404 与错误中间件
+│   ├── app.ts               # 组合根：createApp(overrides) 注入五条跨域只读实现；装配 /health（聚合健康）、座位域路由、订单域路由（含支付回调）、运营只读路由（/api/ops/locks）、404 与错误中间件
 │   ├── server.ts            # 启动与优雅关闭（先停两个扫描器，再关连接）
-│   ├── seat/                # 座位域（`seat-map.routes.ts` 改工厂，`pending` 由组合根注入）：seat-map.*、lock.*、lock-sweeper.ts（1s 到期回收）、seat-state.ts（状态机唯一入口）、seat-release.ts（释放共用的一步）、seat-status.ts（批量读座位状态，订单域唯一入口）、seat-labels.ts（批量读座号，订单域唯一入口）、show-refs.ts（批量读场次标题 / 开场时间，订单域唯一入口）、params.ts
+│   ├── seat/                # 座位域（`seat-map.routes.ts` 改工厂，`pending` 由组合根注入）：seat-map.*、lock.*、lock.queries.ts（3.1 的只读出口：持锁列表 / stale 计数）、lock-sweeper.ts（1s 到期回收）、seat-state.ts（状态机唯一入口）、seat-release.ts（释放共用的一步）、seat-status.ts（批量读座位状态，订单域唯一入口）、seat-labels.ts（批量读座号，订单域唯一入口）、show-refs.ts（批量读场次标题 / 开场时间，订单域唯一入口）、params.ts
 │   ├── order/               # ✅ 订单域：order.service.ts（由持锁座位下单 / 原子接管）、order.routes.ts、payment.service.ts（统一回调结算 / 幂等判定）、payment.gateway.ts（mock 网关三态）、payment.routes.ts（回调 + 网关两条入口）、order-sweeper.ts（1s 超时关单）、query.service.ts（订单 / 票只读列表：count 与 findMany 同事务）、query.routes.ts（`GET /api/orders` / `GET /api/tickets`）
-│   ├── shared/              # 跨域共享：config.ts、db.ts、errors.ts、identity.ts、conflicts.ts（可重试冲突识别）、pagination.ts（分页唯一解析出处：默认 20 / 上限 100）
-│   ├── ops/                 ⬜ Epic 3：监控、强制回收/作废、对账
+│   ├── shared/              # 跨域共享：config.ts（含 `operatorToken` 的 fail-fast）、db.ts、errors.ts、identity.ts、conflicts.ts（可重试冲突识别）、pagination.ts（分页唯一解析出处：默认 20 / 上限 100）
+│   ├── ops/                 ✅ 运营域（3.1 起）：locks.routes.ts（`GET /api/ops/locks` + 令牌闸）、locks.service.ts（剩余秒数 / expired 的纯计算）、health.routes.ts（`GET /health` 聚合健康 + `evaluateHealth` 三判据）；不碰任何表，取数由组合根注入。强制回收/作废（3.2）、对账（3.3）待建
 │   └── generated/           # prisma generate 产物（已 gitignore，不入库）
 ├── web/                     ✅ 前端 SPA（Vite + React 19）
 │   ├── index.html
@@ -299,8 +334,10 @@ cinema-seat/
 │   └── src/                 # main.tsx、App.tsx（1s 轮询 + 支付态状态机）、SeatMap.tsx、PaymentPanel.tsx（支付面板：三态 / 倒计时 / 三出口）、api.ts、client-id.ts、types.ts、seat-map.css
 ├── tests/
 │   ├── global-setup.ts      ✅ 真实库探测 + 缺失表（seat/show/lock）时补迁移（禁止 mock/SQLite 顶替）
-│   ├── config.test.ts       ✅ DATABASE_URL 运行时严格 + TTL=120 / 扫描周期=1s / 每人限购=4 钉值（ADR-2）
+│   ├── config.test.ts       ✅ DATABASE_URL / OPERATOR_TOKEN 的导入期严格 + TTL=120 / 扫描周期=1s / 每人限购=4 钉值（ADR-2）
 │   ├── error-code-contract.test.ts ✅ web 与后端错误码键集双向相等（禁止手抄漂移）
+│   ├── ops-locks.test.ts    ✅ 运营持锁列表 I/O 矩阵（令牌 403 同码同文案 / 升序 / 字段集冻结 / 过期标 expired / no-store / 空表 200）+ `remainingSeconds` 的 500ms 与到期边界（Story 3.1）
+│   ├── health.test.ts       ✅ `/health` 聚合健康（ok 200 / 三判据 503 / 一好一坏可分辨 / 无明细泄漏 / 首个未完成轮判 ok / 4 周期新鲜度边界 / 真库 2 周期 stale 容差）（Story 3.1）
 │   ├── seat-map.test.ts     ✅ 座位图接口与边界 + `mine` 的三种来源（本人有效锁 / 已释放 / 跨场次）+ `pending` 的三种来源（本人待支付 / 他人 / 已结算 / 窗口已过仍 pending）+ `no-store`
 │   ├── lock.test.ts         ✅ 锁座 I/O 矩阵 + 非法跃迁 + 偏索引兜底 + P95
 │   ├── cancel-lock.test.ts  ✅ 取消锁 I/O 矩阵 + 归属 403/409 判定顺序 + 取消与锁座并发交错（Story 1.4）
@@ -308,7 +345,7 @@ cinema-seat/
 │   ├── payment-callback.test.ts ✅ 支付回调与 mock 网关 I/O 矩阵（success/fail/幂等 N≥3/相斥 409/timeout 无回调/非本人 404/并发同单/票表两道唯一闸 + 查票索引形状）（Story 2.2）
 │   ├── app-pay.dom.test.tsx ✅ 支付页（Story 2.2b）：下单 → 三态回显 / 失败分支措辞 / 结算在途禁点 / 超时不自行判定关闭 / 刷新恢复 / 待支付座位可点
 │   ├── query.test.ts        ✅ 订单 / 票查询 I/O 矩阵（三状态倒序 / 他人数据不可见 / status 过滤与非法值 400 / 分页与越界 400 不触达 DB / 同毫秒 id 兜底 / 并发各见自己 / 票上无金额无状态 / no-store）+ `RepeatableRead` 同快照 / 孤儿行 `null` / 105 单真截断 / 空结果（Story 2.6）
-│   ├── module-boundary.test.ts ✅ 表所有权静态契约（订单域不碰 seat 表 / 座位域不碰 order·ticket / 行锁读是唯一例外）
+│   ├── module-boundary.test.ts ✅ 表所有权静态契约（订单域不碰 seat 表 / 座位域不碰 order·ticket / 行锁读是唯一例外）+ 运营域方向（seat·order 不 import ops / ops 不 import db / ops 只允许 `import type` 依赖两域）
 │   ├── order-create.test.ts ✅ 下单 I/O 矩阵（由持锁座位下单 / 无锁 400 / 过期 409 / 重复 409+摘要 / 脏数据 / 404）+ 接管后不被回收 + 同座并发恰 1 单 + 金额取 show + 订单偏索引形状（Story 2.1）
 │   ├── concurrency/lock-mutex.test.ts ✅ N=100 并发抢同座（NFR-1）
 │   ├── concurrency/lock-timeout.test.ts ✅ 到期回收 I/O 矩阵 + 1s 周期时效 + 重入保护（NFR-2）
@@ -322,4 +359,4 @@ cinema-seat/
 └── docs/                    ⬜ 待建：ai-sessions/ 存放各工作流会话记录
 ```
 
-`src/ops` 与 `tests/e2e` 仍为待建（Epic 3），目录命名以架构脊柱的 Structural Seed 为准；`src/order` 自 Story 2.1 起已建，2.2 补齐了「统一回调 + mock 网关 + 票表」，2.5 补了超时关单，2.6 补了订单 / 票两条只读查询。现有四条写路径：由持锁座位下单（2.1）、支付结算（2.2，success / fail）、网关发起支付（2.2，三态）、超时关单（2.5）。
+`src/ops` 自 Story 3.1 起已建（监控部分：持锁列表 + `/health` 聚合健康），强制回收 / 作废（3.2）与对账（3.3）仍在 Epic 3；`tests/e2e` 仍待建。目录命名以架构脊柱的 Structural Seed 为准；`src/order` 自 Story 2.1 起已建，2.2 补齐了「统一回调 + mock 网关 + 票表」，2.5 补了超时关单，2.6 补了订单 / 票两条只读查询。现有四条写路径：由持锁座位下单（2.1）、支付结算（2.2，success / fail）、网关发起支付（2.2，三态）、超时关单（2.5）。3.1 **不新增写路径**：它是纯读故事。

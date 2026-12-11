@@ -42,6 +42,9 @@ export const API_ERROR_CODES = {
   // 支付回调（409）：订单已 closed 却收到 success（钱已付、座位已放走），或已 paid 却收到 fail。
   // 同向重放是幂等 200，不会落在这里；所以这个码出现即代表「状态与这笔支付相斥」，需人工介入。
   ORDER_NOT_PAYABLE: 'ORDER_NOT_PAYABLE',
+  // 运营接口（Story 3.1）：缺 `X-Operator-Token` 或令牌不匹配（403）。两者同码同文案 ——
+  // 前端不该（也无法）据此区分「没配令牌」与「令牌错了」。观众界面不使用该接口，仅留契约副本。
+  OPERATOR_UNAUTHORIZED: 'OPERATOR_UNAUTHORIZED',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
