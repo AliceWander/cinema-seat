@@ -31,6 +31,8 @@
 
 > **交付名对照**：作业模板要求的文件名与工作流默认名不同，交付前已按模板改名（内容未动，`git mv` 保留历史）。`brief.md` → `product-brief.md`、`prd.md` → `PRD.md`、`ARCHITECTURE-SPINE.md` → `architecture.md`、`AGENTS.md` 的规则正文 → `project-context.md`。已完成的历史文档（各 `spec-*.md`、`decision-log.md`、`.memlog.md`）里出现的旧名是当时的记录，不回改；按此对照关系找现在的位置。
 
+> **Word 版**：`README.docx` 为作业要求的 Word 版交付说明，内容两节——与 BMAD 智能体的交互过程、项目最终文件结构；数字与本文件、`decision-log.md`（D-062 口径）一致。
+
 ## 3. 分工说明
 
 两人组，按阶段侧重不同，全程共同维护决策日志与评审台账。
@@ -472,6 +474,7 @@ cinema-seat/
 │   └── seat-contract.test.ts ✅ 座位状态枚举契约（后端 enum ↔ web 类型 ↔ CSS）
 ├── decision-log.md          ✅ 人机决策日志（62 条，其中 29 条否决/实质修改）
 ├── retrospective.md         ✅ 复盘报告（五项度量 + 实验 A 结论 + 实验 B 说明）
+├── README.docx              ✅ 交付说明（交互过程 + 文件结构，Word 版）
 └── demo-10min.mp4           ✅ 10 分钟演示录屏（见 §5.1）
 ```
 
