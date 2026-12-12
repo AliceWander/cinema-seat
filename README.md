@@ -15,17 +15,19 @@
 |---|---|---|
 | 环境准备 | ✅ 完成 | BMAD-METHOD 6.12.1（core / bmm / bmb，34 个 skill） |
 | 选题登记 | ✅ 完成 | 电影票选座系统（并发风险：座位独占） |
-| 分析 · 产品简报 | ✅ 完成 | `brief.md` + `addendum.md`（补充材料） |
+| 分析 · 产品简报 | ✅ 完成 | `product-brief.md` + `addendum.md`（补充材料） |
 | 规划 · PRD | ✅ 完成 | FR-1~FR-14 / NFR-1~NFR-5 / 6 项 Non-Goals |
 | 方案 · 架构 | ✅ 完成 | 5 条 ADR（每条含被否决备选与理由）+ 讲解文档 |
 | 方案 · 史诗与故事 | ✅ 完成 | 3 史诗 / **14 条故事**（含验收标准与实验 A 配对论证） |
-| 方案 · 项目上下文 | ✅ 完成 | `AGENTS.md`：12 条实现规则（交付前改名为 `project-context.md`） |
+| 方案 · 项目上下文 | ✅ 完成 | `project-context.md`：12 条实现规则（`AGENTS.md` 只留指针，供宿主自动加载） |
 | 方案 · 冲刺规划 | ✅ 完成 | `sprint-status.yaml`：14 条故事，过程状态见该文件（过程证据起点） |
 | 实施 · 源码与测试 | ✅ 完成（14/14 故事；3.2 人方真机验收 2026-12-12） | Story 1.1 座位图、1.2 并发锁座、1.3 到期回收、1.4 主动取消 + 1.4b 界面接入、1.5 持锁上限、2.1 由持锁座位下单、2.2 模拟支付网关与统一回调、2.5 订单超时自动关单、2.6 订单与票查询（仅后端）、2.2b 支付页（界面接入：下单 → 模拟支付 → 三态回显 + 座位图 `pending` 合并）、3.1 锁座实时监控（持锁列表 + 聚合健康，仅后端）、3.3 超卖告警与对账（`POST /api/ops/reconcile`，仅后端）、3.2 运营强制释放与作废（含退款登记，仅后端）（22 文件 / 389 项测试全绿，含 N=100 并发、8 并发限购、P95、1s 回收周期、接管后不被回收、同座并发两单、进程关停顺序、支付回调 N≥3 重放与并发同单、脏座位结算回滚、脏票表三态（已付无票 / 撞 `UNIQUE (order_id)` / 撞 `UNIQUE (seat_id, show_id)`）、结算事务预算的语句取消、超时关单 ≤5s、关单退避与同轮去重、「回调 / 关单恰一方赢」、网关 `timeout` → 关单的跨故事接缝、订单/票查询的他人数据不可见与越界分页 400、表所有权的静态边界契约（含运营域方向）、支付页三态与失败分支措辞、超时「不自行判定已关闭」、刷新恢复、待支付座位可点、`pending` 与 `mine` 各答一个问题、运营令牌 403 同码同文案、`remainingSeconds` 的 500ms 边界、`/health` 三条 degraded 判据与 4 周期 / 2 周期容差、对账六条不变式逐类检出与零误报、250→200 截断与 `truncated`、双扫去抖动、403 零 DB 访问、强制释放的三种拒绝（未过期锁 / 订单占位 / 已售）与幂等 `alreadyReleased`、作废的开场口径（已开场不释放座位）与并发同票恰一次退款、作废后再售同座的偏唯一索引、审计随事务回滚消失、规则 2 排除已作废票、规则 5 零误报、规则 1 认任意票行与规则 6 检出作废缺退款、`sold→available` 唯一调用点的静态断言） |
 | 实验 A · 规划深度对照 | ✅ 完成 | X = Story 1.3（完整规划），Y = Story 1.4（仅口述需求，封存于 `experiment/baseline-Y`）；记录见 `_bmad-output/experiments/experiment-A/`。实验结束后 Y 的实现原样合入 main（`3be13ea`） |
 | 复盘与交付 | 🟡 进行中 | `retrospective.md`：度量表 + 实验 A 结论（难度相当性实测不成立） |
 
 > 本节随课程推进同步更新。仓库中未出现的产物，即代表尚未生成——不以计划代替事实。
+
+> **交付名对照**：作业模板要求的文件名与工作流默认名不同，交付前已按模板改名（内容未动，`git mv` 保留历史）。`brief.md` → `product-brief.md`、`prd.md` → `PRD.md`、`ARCHITECTURE-SPINE.md` → `architecture.md`、`AGENTS.md` 的规则正文 → `project-context.md`。已完成的历史文档（各 `spec-*.md`、`decision-log.md`、`.memlog.md`）里出现的旧名是当时的记录，不回改；按此对照关系找现在的位置。
 
 ## 3. 分工说明
 
@@ -38,7 +40,7 @@
 - 模型：DeepSeek-V4.1-Flash（全部会话与子代理同模型，未切换）
 
 **使用范围**
-- 全部规划产物（brief、PRD、架构脊柱、epics、`AGENTS.md`、`sprint-status.yaml`）由工作流生成、人方逐条审阅与改写；否决与实质修改记在 `decision-log.md`（62 条中 29 条属否决/实质修改）。
+- 全部规划产物（`product-brief.md`、`PRD.md`、`architecture.md`、`epics.md`、`project-context.md`、`sprint-status.yaml`）由工作流生成、人方逐条审阅与改写；否决与实质修改记在 `decision-log.md`（62 条中 29 条属否决/实质修改）。
 - 实现：Story 1.1–1.3 的代码与测试由实现子代理写出，人方逐条裁定评审发现（每故事三轮、每轮 3–4 路并行评审）。
 - 实验 A 的对照组（Story 1.4）由**仅收到一段口述需求**的独立子代理在 `experiment/baseline-Y` 分支实现并封存，条件与结论见 `_bmad-output/experiments/experiment-A/record.md`（含混杂因素登记）。实验结束后该实现**原样合并**进 main（`3be13ea`），合并时只补文档、不改封存分支上的代码。
 - 未由 AI 代做的部分：选题、范围取舍、四条 ADR 的最终选择、全部否决判定、实验设计。
@@ -364,7 +366,8 @@ COMMIT;
 cinema-seat/
 ├── .gitignore
 ├── .env.example             ✅ DATABASE_URL / PORT / OPERATOR_TOKEN 模板（.env 不入库）
-├── AGENTS.md                ✅ 智能体规则书（12 条实现规则，交付前改名为 project-context.md）
+├── project-context.md       ✅ 智能体规则书（12 条实现规则；作业交付名）
+├── AGENTS.md                ✅ 指针（3 行，宿主自动加载后指向 project-context.md）
 ├── README.md
 ├── package.json             ✅ scripts：dev / dev:api / dev:web / test / typecheck / db:migrate / db:seed
 ├── package-lock.json
@@ -377,14 +380,14 @@ cinema-seat/
 ├── _bmad-output/            # 所有工作流产物
 │   ├── planning-artifacts/
 │   │   ├── briefs/brief-cinema-seat-2026-12-10/
-│   │   │   ├── brief.md             ✅ 产品简报
+│   │   │   ├── product-brief.md     ✅ 产品简报
 │   │   │   ├── addendum.md          ✅ 补充材料（考虑过什么、为什么没选）
 │   │   │   └── .memlog.md           ✅ 该工作流决策事件流
 │   │   ├── prds/prd-cinema-seat-2026-12-10/
-│   │   │   ├── prd.md               ✅ FR-1~14 / NFR-1~5
+│   │   │   ├── PRD.md               ✅ FR-1~14 / NFR-1~5
 │   │   │   └── .memlog.md           ✅
 │   │   ├── architecture/architecture-cinema-seat-2026-12-10/
-│   │   │   ├── ARCHITECTURE-SPINE.md    ✅ 5 条 ADR + 不变量
+│   │   │   ├── architecture.md      ✅ 5 条 ADR + 不变量
 │   │   │   ├── architecture-overview.html ✅ 讲解文档
 │   │   │   └── .memlog.md               ✅
 │   │   └── epics.md                 ✅ 3 史诗 / 14 条故事（FR→ADR→故事→冲刺 全标注）

@@ -2,8 +2,8 @@
 status: final
 stepsCompleted: [1, 2, 3, 4]
 inputDocuments:
-  - "_bmad-output/planning-artifacts/prds/prd-cinema-seat-2026-12-10/prd.md"
-  - "_bmad-output/planning-artifacts/architecture/architecture-cinema-seat-2026-12-10/ARCHITECTURE-SPINE.md"
+  - "_bmad-output/planning-artifacts/prds/prd-cinema-seat-2026-12-10/PRD.md"
+  - "_bmad-output/planning-artifacts/architecture/architecture-cinema-seat-2026-12-10/architecture.md"
   - "_bmad-output/planning-artifacts/briefs/brief-cinema-seat-2026-12-10/addendum.md"
 ---
 
@@ -59,7 +59,7 @@ NFR-5: 金额精度 —— 所有金额字段以整数分存储与运算，全�
 
 ### Additional Requirements
 
-> 以下技术需求源自架构文档（ARCHITECTURE-SPINE.md），会影响史诗与故事的实现方式，需在对应故事中体现。
+> 以下技术需求源自架构文档（architecture.md），会影响史诗与故事的实现方式，需在对应故事中体现。
 
 - **Starter Template（冷启动脚手架）**：架构 §Stack / §Structural Seed 定义了项目骨架，需在 Epic 1 Story 1 之前搭建。技术栈：TypeScript 5.x + Node.js 22 LTS + React 19 + Vite（SPA，非 SSR）+ Express + Prisma 7.x（锁 ^7，勿升 8 RC）+ PostgreSQL 16+ + Vitest/Jest。目录结构按 `src/{seat,order,ops,shared}` + `migrations/` + `tests/{concurrency,e2e}`。
 - **ADR-1（锁座原子判定落点）**：锁座互斥必须在数据库层完成，禁止应用层进程内锁。座位表条件更新 `UPDATE ... WHERE status='available'` 以影响行数==1 判定；锁表偏唯一索引 `UNIQUE (seat_id, show_id) WHERE released_at IS NULL`；需要「先读后写」用 `SELECT ... FOR UPDATE`。

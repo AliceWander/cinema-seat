@@ -9,7 +9,7 @@ status: final
 created: '2026-12-10'
 updated: '2026-12-10'
 binds: ['FR-1..FR-14', 'NFR-1..NFR-5']
-sources: ['_bmad-output/planning-artifacts/prds/prd-cinema-seat-2026-12-10/prd.md']
+sources: ['_bmad-output/planning-artifacts/prds/prd-cinema-seat-2026-12-10/PRD.md']
 companions: []
 ---
 
