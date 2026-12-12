@@ -16,7 +16,7 @@ context:
 
 **Problem:** 座位状态与它的两份账本（`lock` / `ticket`、`order`）一旦脱节——座位卖了没票、票在座位没卖、锁压在没人持有的座位上——观众侧看不出异常，运营也不知道，只有出事时才发现。FR-14 要求这台「比对机器」持续存在，且一致时零误报。
 
-**Approach:** 在 `src/ops/` 加手动触发端点 `POST /api/ops/reconcile`（复用 3.1 的运营令牌闸），一次只读扫描四类数据（座位状态 / 有效锁 / 全部票 / 未关单占位），用四条固定不变式比对，返回分类计数与不一致明细，并对每条打结构化告警日志。**不做定时对账，不自动修复。**
+**Approach:** 在 `src/ops/` 加手动触发端点 `POST /api/ops/reconcile`（复用 3.1 的运营令牌闸），一次只读扫描四类数据（座位状态 / 有效锁 / 全部票 / 未关单占位），用四条固定不变式比对，返回分类计数与不一致明细；检出不一致时打**一条**结构化告警日志（带分类计数与少量样本，不逐条刷屏）。**不做定时对账，不自动修复。**
 
 ## Boundaries & Constraints
 
@@ -96,7 +96,7 @@ context:
 - **实现与规格一致的三处判据**：① 路由顺序 `no-store` → 令牌闸 → 取数，403 的四个 reader 零调用由 spy 钉住；② 首扫非空才复扫、交集按 `(type, showId, seatId)`，健康路径单扫；③ `counts` 全量、`mismatches` 默认 200 条 + `truncated`。
 - **`type` 的「升序」取字符串字典序**（不是规则编号序）：与 JSON 消费者对 `type` 直接排序的结果一致，比较器用 `<` 而非 `localeCompare`（不受 locale 影响）。同一 `type` 内按 `showId`、`seatId` 数值升序。
 - **路由上没有 limit 开关**：`reconcile({ ..., limit })` 是纯函数的入参（默认 200，单测覆盖 limit=1），`POST /api/ops/reconcile` 恒用默认值 —— 规格只要求「可截断、默认 200」，多一个没人设的依赖参数只会变成第二个口径。
-- **告警是一条摘要 `console.warn`**（total / truncated / counts / 最多 10 条样本），不逐条打：规格 Approach 写「对每条打结构化告警日志」、Tasks 写「一条摘要」，按更具体的 Tasks 落地。
+- **告警是一条摘要 `console.warn`**（checkedAt / scanned / total / truncated / counts / 最多 10 条样本），不逐条打。冻结块 Approach 原写「对每条打结构化告警日志」、Tasks 写「一条摘要」；**人方 2026-12-12 11:25 裁定「改原文、Tasks 按日志走、不动 Spec Change Log」**，Approach 已按裁定改为「一条摘要 + 少量样本」，两处文本现已一致，代码无需变动。
 - **种子数据不是健康数据**：`prisma/seed.ts` 直接写 80/10/6 的 `seat.status` 而没有锁 / 票账本（1.3 登记遗留），所以刚种完库对账会报 10 条 `LOCKED_SEAT_WITHOUT_OWNER` + 6 条 `SOLD_WITHOUT_TICKET`。这不是误报，README 已写明「先真锁几把 / 真下单再验 consistent」。
 - **验证**：`npm run typecheck` 干净；`npm test` 21 文件 / 343 项全绿（既有 322 + 新增 21，评审 patch 补 4 例）。反向验证四条按 AC 列表真跑后回退（① 8 红、② 1 红、③ 2 红、④ 2 红），确认每条用例都有反例能力；评审后另由实现侧对 `closed` 不占位与规则 2/3 状态分支各做一次变异验证（放宽 `where` / 收窄判据 → 对应用例变红）。
 - **主控复核（2026-12-12）**：独立重跑 `npm run typecheck` 干净、`npm test` 21/343 全绿；并自行抽验反向验证③（把 `DEFAULT_MISMATCH_LIMIT` 临时改成 `Infinity`）→ `tests/reconcile.test.ts` 1 红（250 条用例），回退后复绿，"截断"这条判据确有反例能力。
@@ -115,7 +115,7 @@ context:
 |---|---|---|---|---|
 | 1 | 盲审 #1 / 边界 #1 / 盲审 #8 | 四条不变式没有「订单 ↔ 座位」这条边：`paid` 订单 + 座位 `available` + 无票 → 四类全 0；3.2 作废若「删票 + 放座 + 订单仍 `paid`」同样全 0 | `low` · **defer** | 事实成立：`reconcile.service.ts` 只在 `sold`/`locked` 两个座位状态上判，`openOrderSeats` 仅供规则 4 用（`seat.status === 'locked'` 分支）。但四条规则是冻结块逐条列出的、人方 2026-12-12 批准的范围，第五条规则属意图变更，本故事不擅自加。已登记为 3.2 落地前必须回答的债 |
 | 2 | 盲审 #2 | `counts` 标称「全量真值」实为两扫交集计数，被去抖动滤掉的条数无出口 | `false` | 「全量真值」在 spec 与 README 的上下文里对照的是**截断**（`counts` 不受 `limit` 影响），不是对照去抖动；被滤掉的行按定义是「两次扫描不都成立」的未确认态，计入即是误报。README:137 与 `toReport` 注释都写明了这层 |
-| 3 | 盲审 #3 / 边界 #6 | 冻结块 Approach 写「对每条打结构化告警日志」，实现只打一条摘要 + 10 条样本；且 `## Spec Change Log` 仍为「（暂无）」 | `low` · **按规则驳回** | 事实成立，且 `## Tasks` 明写「一条摘要 `console.warn`」，spec 内部本就两说，实现按更具体的一条。修法是改冻结块文本（人方所有），按评审规则「fix 是编辑本 spec」不修 —— 已在 Summary 里提交人方定夺，不自行改原文 |
+| 3 | 盲审 #3 / 边界 #6 | 冻结块 Approach 写「对每条打结构化告警日志」，实现只打一条摘要 + 10 条样本；且 `## Spec Change Log` 仍为「（暂无）」 | `low` · **按规则驳回** | 事实成立，且 `## Tasks` 明写「一条摘要 `console.warn`」，spec 内部本就两说，实现按更具体的一条。修法是改冻结块文本（人方所有），按评审规则「fix 是编辑本 spec」不修 —— 已在 Summary 里提交人方定夺，不自行改原文。**人方 2026-12-12 11:25 裁定「改原文」**：Approach 已改为「一条摘要 + 少量样本」，Tasks 不动，Spec Change Log 按人方指示不加条目 |
 | 4 | 盲审 #4 | ADR-5 写「定时对账默认关闭、e2e/demo 可开」，spec 直接「不加开关」，偏离未登记 | `false` | 偏离**已登记**：spec 的「决策记录」第二条即人方裁定「不做定时对账、不加 `RECONCILE_INTERVAL_MS`」。ADR-5 的「默认关闭」在本故事的口径下等价于「不实现定时器」，无 e2e 消费者，故不构成未登记偏离 |
 | 5 | 盲审 #5 | README 基线 317 + 新增 17 ≠ 339，spec 却称既有 322，计数自相矛盾 | `false` | 317 是 3.1 评审加 5 例后残留的旧数（`sprint-status.yaml` 的 3.1 注释记的是 322）。实跑 `npm test` = 21 文件 / 339 项，`tests/reconcile.test.ts` 17 项，322 + 17 = 339 自洽；本 diff 把 README 从旧值 317 改正为 339 |
 | 6 | 盲审 #6 / 验证缺口 other | `sprint-status.yaml` 仍 `in-progress`，spec 已 `in-review` | `low` · **patch**（主控自改） | 事实成立，属工作流记账滞后；评审收尾时把 `3-3` 置 `review` 并更新 `last_updated` |

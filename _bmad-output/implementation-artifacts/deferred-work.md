@@ -246,7 +246,7 @@
   evidence: `src/app.ts:110`（`createOpsRouter`）与 `:121`（`createReconcileRouter`）。当前无行为影响：`/locks` 与 `/reconcile` 路径不重叠，Express 顺序无关。合并成一个 ops 路由要动 3.1 的装配与其测试（9 例），单独为它开一轮改动收益不抵风险；3.2 必然还要往 `src/ops/` 加路由，届时一并收口成一个 `createOpsRouter` 更省。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Triage #3，盲审 #3 / 边界 #6 合并）
-  status: open（**等人方裁定，spec 冻结块原文未动**）
+  status: resolved（人方 2026-12-12 11:25 裁定「改原文」，Approach 已改为「一条摘要 + 少量样本」，代码不变）
   summary: 冻结块 Approach 写「对每条打结构化告警日志」，实现与其 Tasks 一致地只打**一条摘要**（`total` / `truncated` / `counts` / `checkedAt` / `scanned` / 最多 10 条样本）。两处文本互相矛盾。
-  evidence: spec 的 `<frozen-after-approval>` 内 Approach 段与 `## Tasks` 的「一条摘要 `console.warn`」直接冲突；实现选了更具体的一条，并在 Implementation Notes 记录，按 AGENTS 的纪律未改冻结块原文。按评审规则「fix 是编辑本 spec」不予修改，但这属于「冻结块与实现不一致」，需人方在两种处置里选一：① 人方改冻结块为「一条摘要 + 样本」，② 实现改为逐条结构化日志（大库上会刷屏，需配采样上限）。
+  evidence: spec 的 `<frozen-after-approval>` 内 Approach 段与 `## Tasks` 的「一条摘要 `console.warn`」直接冲突；实现选了更具体的一条，并在 Implementation Notes 记录，按 AGENTS 的纪律未改冻结块原文。按评审规则「fix 是编辑本 spec」不予修改，但这属于「冻结块与实现不一致」，需人方在两种处置里选一：① 人方改冻结块为「一条摘要 + 样本」，② 实现改为逐条结构化日志（大库上会刷屏，需配采样上限）。**人方 2026-12-12 11:25 选了 ①**：Approach 改为「一条摘要 + 少量样本」，Tasks 不动，Spec Change Log 按人方指示未加条目（授权直接记录在 Implementation Notes 与 Triage #3）。
 
