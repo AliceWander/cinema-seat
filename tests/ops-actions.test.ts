@@ -791,25 +791,28 @@ describe('作废后对账（AC10）', () => {
     ).toEqual([]);
   });
 
-  it('已开场作废的座位会被规则 1 报出（票已作废、座位仍 sold）—— 当前口径，待裁定', async () => {
-    // 这是 3.2 冻结块只改了规则 2、没动规则 1 的直接后果：已开场的作废票不能再当「座位该是 sold」
-    // 的凭据（票失效了），于是规则 1 把「sold 但无有效票」报成不一致。spec 的 AC10 只覆盖
-    // 「未开场作废」，这里把现行为钉住 —— 若人方裁定规则 1 也认作废票，这条用例应当同步改成
-    // 「不报」（见 spec 的 Implementation Notes 与 3.3 的 Spec Change Log 建议）。
+  it('已开场作废的座位**不再**被规则 1 报出（人方 2026-12-12 裁定：`sold` 只要求存在任意票行）', async () => {
+    // 旧口径（3.2 交付时）把这一格报成 `SOLD_WITHOUT_TICKET`：座位仍 `sold`、票已失效。
+    // 人方 2026-12-12 裁定规则 1 改为「存在任意票行（含已作废）即一致」，并明确判据不得引入
+    // `starts_at` / 当前时间 —— 否则对账结论就会随扫描时刻漂移。这条用例按裁定**故意翻转**：
+    // 同一夹具现在必须一条都不报；同时钉住规则 6 不误报（该票有退款行，作废是完整的）。
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     const response = await request(app)
       .post('/api/ops/reconcile')
       .set('X-Operator-Token', OPERATOR_TOKEN);
+    expect(response.status).toBe(200);
     const body = response.body as {
       mismatches: { type: string; showId: number; seatId: number }[];
     };
 
-    expect(body.mismatches).toContainEqual({
-      type: 'SOLD_WITHOUT_TICKET',
-      showId: showStarted,
-      seatId: fx.startedSeat,
-    });
+    // 按座位过滤而不是整场过滤：其他用例在 `showStarted` 留下什么与本条判据无关。
+    const onStartedSeat = body.mismatches.filter(
+      (mismatch) => mismatch.showId === showStarted && mismatch.seatId === fx.startedSeat,
+    );
+    expect(onStartedSeat).toEqual([]);
+    expect(onStartedSeat).not.toContainEqual({ type: 'SOLD_WITHOUT_TICKET', showId: showStarted, seatId: fx.startedSeat });
+    expect(onStartedSeat).not.toContainEqual({ type: 'VOIDED_WITHOUT_REFUND', showId: showStarted, seatId: fx.startedSeat });
   });
 });
 

@@ -272,3 +272,37 @@ describe('运营写入口的边界（Story 3.2：编排在 ops、写在各自域
     }
   });
 });
+
+/**
+ * Story 3.2 / D-061：`sold → available` 只留给「作废未开场的票」这一条路径。
+ *
+ * 状态机白名单在 3.2 放开了这条边（不加就是**静默 false**：票作废了、座位永远停在 `sold`）。
+ * 但「放开一条边」与「这条边可以随便用」是两件事：它一旦被支付失败 / 关单 / 回收路径误用，
+ * 就等于允许把已售的座位退回可选，同一座位会被卖第二次（超卖）。这类越界**行为测试抓不到** ——
+ * 多写一处 `from: 'sold'` 照样能跑绿，所以照 2.2b / 3.1 的先例钉在源码上。
+ */
+describe('座位状态机的 sold → available 只有作废路径（D-061）', () => {
+  const FROM_SOLD = /from:\s*'sold'/;
+
+  it('白名单里有 `sold→available`（正向锚点：删掉它，「作废释放座位」会静默失效）', () => {
+    const stateMachine = readFileSync(join(SRC, 'seat/seat-state.ts'), 'utf8');
+    expect(stateMachine).toContain("'sold→available'");
+  });
+
+  it('全 `src/` 只有 `void-ticket.service.ts` 传 `from: sold`', () => {
+    const files = ['seat', 'order', 'ops', 'shared'].flatMap((module) => readModule(module));
+    const found = hits(files, FROM_SOLD);
+
+    expect(
+      found,
+      `sold 出发的跃迁出现在作废路径之外（已售座位退回可选的唯一合法理由是作废）：\n${found.join('\n')}`,
+    ).toHaveLength(1);
+    expect(found[0]).toContain('src/order/void-ticket.service.ts');
+  });
+
+  it('反向自检：别处写下 `from: sold` 会被这条契约抓到', () => {
+    // 与 3.1 的「纯类型导入样例」同手法：证明正则不是空转。
+    const sample = [{ path: 'src/seat/sample.ts', text: "        from: 'sold',\n" }];
+    expect(hits(sample, FROM_SOLD)).toHaveLength(1);
+  });
+});

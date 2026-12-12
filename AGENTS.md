@@ -53,6 +53,12 @@
 
 **评审判据可机械执行：** `git diff` 命中冻结块，而同一提交的 `Spec Change Log` 里找不到「建议 + 待确认」→ 按 `high` 处理并回退，不讨论措辞好坏。理由是硬边界（`Never` 里的「不做 X」）一旦先改后问，实现早已按新边界写完，人方说「不同意」只能推倒重来 —— 内容对不等于程序对（为什么立这条见 `decision-log.md` D-057）。
 
+## 座位状态机的 `sold → available` 只服务作废（受管块之外的补充规则，`bmad-project-context` 刷新不会覆盖）
+
+**`sold → available` 不是通用回滚边。** 白名单在 3.2 放开它，唯一目的是「未开场的票被作废后，座位回到可选再售」；调用点唯一，在 `src/order/void-ticket.service.ts`，且必须在「票 `voided_at` 已置位 + `refund_record` 已登记 + 订单已 `closed`」之后。已开场的作废只让票失效、座位保持 `sold` —— 否则同一座位会被卖第二次（超卖）。
+
+**判据可机械执行：** `src/` 里 `from: 'sold'` 只能出现一处（`tests/module-boundary.test.ts` 的「`sold → available` 只有作废路径」三条断言：白名单正向锚点 / 全 `src/` 唯一命中且路径正确 / 假样本反向自检）。多出一处即红；要新增第二条出口，必须先在这里论证「为什么它不会把已售座位退回可选」，并在同一提交里改该测试（为什么立这条见 `decision-log.md` D-061）。
+
 ## 前端身份与支付页的归属（受管块之外的补充规则，`bmad-project-context` 刷新不会覆盖）
 
 **观众身份只有一份实现：`web/src/client-id.ts` 的 `getClientId()`。** 所有带身份的前端请求（锁座 / 取消 / 下单 / 支付 / 订单与票查询）一律从它取 `X-Client-Id`，禁止在组件里另存 `clientId`、另生成 UUID 或读第二个 storage key —— 两套身份会让「同一浏览器」的限购、`mine`、我的订单各自算一个 holder。后端侧对应 `src/shared/identity.ts` 的 `requireClientId` / `optionalClientId`，形状由 `tests/client-id.test.ts` 双向钉住。

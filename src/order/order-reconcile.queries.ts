@@ -10,6 +10,10 @@ import { prisma } from '../shared/db';
  *
  * **票的「失效」由 `voided_at` 表达**（Story 3.2）：`TicketKey` 带 `voided`，对账规则 2 只对
  * **有效票**说话 —— 已作废的票不再要求座位 `sold`（它的座位已被放回可选，可能已经再卖出去了）。
+ * 但规则 1 反过来只认「有没有票行」：已作废的票同样证明这个座位卖出过（已开场作废的终态是
+ * 「座位 `sold` + 票已失效」），2026-12-12 人方裁定「任意票行即一致」。
+ *
+ * `TicketKey.refunded` 供规则 6 用（同日裁定）：票已作废却没有退款登记，说明作废只写了一半。
  */
 
 /**
@@ -22,6 +26,8 @@ export interface TicketKey {
   showId: number;
   seatId: number;
   voided: boolean;
+  /** 是否有退款登记（`refund_record` 有对应 `ticket_id` 行）：规则 6 判「作废是否落了退款账」。 */
+  refunded: boolean;
 }
 
 /** 一份「未关单订单占位」的定位键：同上。 */
@@ -38,16 +44,23 @@ export interface OpenOrderSeatKey {
  * 同一座位的历史作废票可以有任意多张；对账侧的 `(type, showId, seatId)` 去重会把它收敛成一条。
  *
  * `voidedAt` 映射成 `voided: boolean`：对账只需要「参不参与规则 2」，不需要时刻。
+ *
+ * **退款态在同一条函数里补读**（2026-12-12 规则 6）：`ticket` 与 `refund_record` 都归订单域，
+ * 两条窄列读在域内 `Promise.all` 并发，对外仍是**一个** reader —— 组合根的注入缝与 403 的
+ * 「四个 reader 零调用」断言都不必改（多一个 reader 就多一条没人用的装配参数）。
  */
 export async function listTicketKeys(): Promise<TicketKey[]> {
-  const rows = await prisma.ticket.findMany({
-    select: { showId: true, seatId: true, voidedAt: true },
-  });
+  const [rows, refunds] = await Promise.all([
+    prisma.ticket.findMany({ select: { id: true, showId: true, seatId: true, voidedAt: true } }),
+    prisma.refundRecord.findMany({ select: { ticketId: true } }),
+  ]);
+  const refundedTicketIds = new Set(refunds.map((row) => row.ticketId));
 
   return rows.map((row) => ({
     showId: row.showId,
     seatId: row.seatId,
     voided: row.voidedAt !== null,
+    refunded: refundedTicketIds.has(row.id),
   }));
 }
 

@@ -36,7 +36,7 @@ export interface OpsRouterDeps {
   listActiveLocks: (now: Date) => Promise<ActiveLockRow[]>;
   /** 座位域：全量座位状态（对账的真相侧）。 */
   listSeatStatusRows: () => Promise<SeatStatusRow[]>;
-  /** 订单域：全部票的键（含作废态）。 */
+  /** 订单域：全部票的键（含作废态与退款态）。 */
   listTicketKeys: () => Promise<TicketKey[]>;
   /** 订单域：未关单（`pending` / `paid`）订单占位的键。 */
   listOpenOrderSeatKeys: () => Promise<OpenOrderSeatKey[]>;
@@ -90,8 +90,9 @@ export interface ReconcileResponse extends ReconcileReport {
 }
 
 /**
- * 读四份窄列快照。四条语句并发（单影院量级、全走索引）；`now` 只取一次，
- * 与 3.1 的「一次请求只取一个当前时刻」同口径（对账的锁侧不判过期，`now` 仅为出口签名一致）。
+ * 读四份窄列快照。四份并发（单影院量级、全走索引；票侧那一条内部再并发读 `refund_record`，
+ * 仍由一个 reader 出口）；`now` 只取一次，与 3.1 的「一次请求只取一个当前时刻」同口径
+ * （对账的锁侧不判过期，`now` 仅为出口签名一致）。
  */
 async function readSnapshot(deps: OpsRouterDeps): Promise<ReconcileSnapshot> {
   const now = new Date();
@@ -161,7 +162,7 @@ export function createOpsRouter(deps: OpsRouterDeps): Router {
   /**
    * `POST /api/ops/reconcile` —— 手动对账（Story 3.3 / FR-14）。
    *
-   * 一次**只读**扫描四类数据、用五条固定不变式比对，返回分类计数与不一致明细，并对不一致打一条
+   * 一次**只读**扫描四类数据、用六条固定不变式比对，返回分类计数与不一致明细，并对不一致打一条
    * 结构化告警日志。**不做定时对账、不自动修复**（ADR-5）。
    * 检出不一致**不改 HTTP 状态**：仍 200 + `status='mismatch'`（报告是数据，不是故障）。
    */
@@ -169,7 +170,7 @@ export function createOpsRouter(deps: OpsRouterDeps): Router {
     res.set('Cache-Control', 'no-store');
     requireOperator(req, deps.operatorToken);
 
-    // 健康路径只扫一次：五条规则全零时没有任何「半态」可去抖动。
+    // 健康路径只扫一次：六条规则全零时没有任何「半态」可去抖动。
     const first = await readSnapshot(deps);
     let mismatches: Mismatch[] = collectMismatches(first);
     let latest = first;

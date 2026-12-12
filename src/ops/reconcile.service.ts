@@ -2,7 +2,8 @@ import type { TicketKey } from '../order/order-reconcile.queries';
 import type { SeatStatusRow } from '../seat/seat-reconcile.queries';
 
 /**
- * 对账的五条不变式（Story 3.3 / FR-14，规则 5 由 3.2 追加）。
+ * 对账的六条不变式（Story 3.3 / FR-14；规则 5 由 3.2 追加，规则 1 口径修订与规则 6 由
+ * 2026-12-12 人方裁定追加）。
  *
  * 这个文件**只做纯集合运算**：输入是四份已经取好的只读快照（座位状态 / 有效锁 / 全部票 /
  * 未关单占位），输出分类计数与明细。一个 ORM 都不碰、不读时钟、不写日志 —— 路由负责取数与告警，
@@ -12,17 +13,18 @@ import type { SeatStatusRow } from '../seat/seat-reconcile.queries';
  */
 
 /**
- * 五类不一致。
+ * 六类不一致。
  *
  * 命名与冻结块的不变式一一对应（顺序即规则编号）：
- * 1. `SOLD_WITHOUT_TICKET` —— `status='sold'` 但无对应票；
+ * 1. `SOLD_WITHOUT_TICKET` —— `status='sold'` 但**一行票都没有**（存在任意票行、含已作废的票，即一致）；
  * 2. `TICKET_WITHOUT_SOLD_SEAT` —— 有**有效**票但座位存在且 `status≠'sold'`；
  * 3. `ACTIVE_LOCK_ON_UNLOCKED_SEAT` —— 有效锁（`released_at IS NULL`）但座位存在且 `status≠'locked'`；
  * 4. `LOCKED_SEAT_WITHOUT_OWNER` —— `status='locked'` 但既无有效锁、也无未关单订单占位；
  * 5. `ORDER_ON_SELLABLE_SEAT` —— 未关单（`pending` / `paid`）订单的座位存在且 `status='available'`
- *    （3.2 作废的连锁：订单若不关，退掉的座位会一边被人卖、一边挂着未完成订单）。
+ *    （3.2 作废的连锁：订单若不关，退掉的座位会一边被人卖、一边挂着未完成订单）；
+ * 6. `VOIDED_WITHOUT_REFUND` —— 票已作废（`voided_at IS NOT NULL`）却无退款登记（`refund_record` 无行）。
  *
- * 逐条独立计数、不合并成一句「不一致」：处置动作不同（补票 / 查票 / 释放锁 / 找订单 / 查订单），
+ * 逐条独立计数、不合并成一句「不一致」：处置动作不同（补票 / 查票 / 释放锁 / 找订单 / 查订单 / 查退款），
  * 合并之后就只剩「有人得去看一眼」。
  */
 export const MISMATCH_TYPES = [
@@ -31,6 +33,7 @@ export const MISMATCH_TYPES = [
   'ACTIVE_LOCK_ON_UNLOCKED_SEAT',
   'LOCKED_SEAT_WITHOUT_OWNER',
   'ORDER_ON_SELLABLE_SEAT',
+  'VOIDED_WITHOUT_REFUND',
 ] as const;
 
 export type MismatchType = (typeof MISMATCH_TYPES)[number];
@@ -63,7 +66,12 @@ export interface ReconcileInput {
   seats: readonly SeatStatusRow[];
   /** 有效锁（`released_at IS NULL`）：`listActiveLocks` 的行天然满足本形状。 */
   activeLocks: readonly SeatKey[];
-  /** 全部票的键，带作废态（`TicketKey.voided`）：已作废的票不参与规则 2（3.2）。 */
+  /**
+   * 全部票的键，带作废态与退款态（`TicketKey.voided` / `refunded`）。
+   *
+   * 两态各管一条规则：`voided` 让票退出规则 2（3.2），但仍是规则 1 的「有票」凭据；
+   * `voided && !refunded` 归规则 6。
+   */
   tickets: readonly TicketKey[];
   /** 未关单（`pending` / `paid`）订单占位的键。 */
   openOrderSeats: readonly SeatKey[];
@@ -97,7 +105,7 @@ function mismatchKeyOf(mismatch: Mismatch): string {
 }
 
 /**
- * 五条规则的全量明细：已按 `(type, showId, seatId)` 去重并升序，**不截断**。
+ * 六条规则的全量明细：已按 `(type, showId, seatId)` 去重并升序，**不截断**。
  *
  * `type` 的「升序」取字符串字典序（与 JSON 消费者对 `type` 直接排序的结果一致），
  * 再按 `showId`、`seatId` 数值升序 —— 顺序是契约的一部分：两次请求、两台机器给出的报告可逐行比对。
@@ -107,9 +115,11 @@ export function collectMismatches(input: Omit<ReconcileInput, 'limit'>): Mismatc
   const seatByKey = new Map<string, SeatStatusRow>();
   for (const seat of input.seats) seatByKey.set(keyOf(seat.showId, seat.id), seat);
 
-  // 只把**有效票**放进集合：已作废的票（3.2）不占「座位该是 sold」这条判据。
-  const ticketKeys = new Set(
-    input.tickets.filter((ticket) => !ticket.voided).map((ticket) => keyOf(ticket.showId, ticket.seatId)),
+  // 规则 1 只认「有没有票行」：已作废的票同样证明这个座位卖出过 —— 已开场作废的终态是
+  // 「座位 `sold` + 票已失效」，把作废票排除会让每次开场后退票都留一条假阳性（2026-12-12 裁定）。
+  // 规则 2 反过来只认有效票（3.2），所以那边逐张票判 `voided`，不建集合。
+  const allTicketKeys = new Set(
+    input.tickets.map((ticket) => keyOf(ticket.showId, ticket.seatId)),
   );
   const activeLockKeys = new Set(input.activeLocks.map((lock) => keyOf(lock.showId, lock.seatId)));
   const openOrderKeys = new Set(
@@ -127,8 +137,8 @@ export function collectMismatches(input: Omit<ReconcileInput, 'limit'>): Mismatc
   };
 
   for (const seat of input.seats) {
-    // 规则 1：座位是 `sold`，账本上却没有票。
-    if (seat.status === 'sold' && !ticketKeys.has(keyOf(seat.showId, seat.id))) {
+    // 规则 1：座位是 `sold`，却一行票都没有（含已作废的票也算「有票」）。
+    if (seat.status === 'sold' && !allTicketKeys.has(keyOf(seat.showId, seat.id))) {
       record('SOLD_WITHOUT_TICKET', seat.showId, seat.id);
     }
 
@@ -143,6 +153,13 @@ export function collectMismatches(input: Omit<ReconcileInput, 'limit'>): Mismatc
   }
 
   for (const ticket of input.tickets) {
+    // 规则 6（2026-12-12 裁定）：票已作废、却没有退款登记 —— 「作废」与「退款台账」是同一笔事实的
+    // 两面，只写一面说明有一半没落地（事务中途失败 / 有人手工改库）。判据只有这两个字段：
+    // 不看金额、不看订单、不读时钟，结论与扫描时刻无关。
+    if (ticket.voided && !ticket.refunded) {
+      record('VOIDED_WITHOUT_REFUND', ticket.showId, ticket.seatId);
+    }
+
     // 规则 2 只对**有效票**说话（3.2）：作废票的座位已被放回可选（未开场）或仍 sold（已开场），
     // 两种都不是「票与非 sold 座位不一致」，把作废票算进来会让每次退票都报一条假阳性。
     if (ticket.voided) continue;
@@ -202,6 +219,7 @@ export function toReport(
     ORDER_ON_SELLABLE_SEAT: 0,
     SOLD_WITHOUT_TICKET: 0,
     TICKET_WITHOUT_SOLD_SEAT: 0,
+    VOIDED_WITHOUT_REFUND: 0,
   };
   for (const mismatch of mismatches) counts[mismatch.type] += 1;
 
@@ -215,7 +233,7 @@ export function toReport(
 }
 
 /**
- * 一次对账（纯函数）：四规则 → 去重排序 → 全量计数 + 明细截断。
+ * 一次对账（纯函数）：六规则 → 去重排序 → 全量计数 + 明细截断。
  *
  * 路由的「健康路径单扫、命中后复扫取交集」由调用方编排：这里不读两次、不比较两次 ——
  * 双扫是「读快照之间的半提交态」的处置，不是对账规则的一部分。

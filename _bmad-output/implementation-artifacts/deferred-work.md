@@ -253,9 +253,9 @@
 ## Deferred from: 3.2 强制释放与作废（2026-12-12）
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-2-force-release-void.md`（Implementation Notes「已知后果」）
-  status: open（**待人方裁定 3.3 的规则 1 是否也认「已作废票」**）
+  status: resolved（人方 2026-12-12 14:00 裁定：3.3 规则 1 改「存在任意票行（含已作废）即一致」，判据不引入 `starts_at` / 时钟）
   summary: 已开场作废的座位（票已失效、座位仍 `sold`）会被 3.3 的规则 1 报成 `SOLD_WITHOUT_TICKET` —— 每次开场后退票都会留下一条「不一致」，直到有人手动复核。
-  evidence: 规则 1 的判据是「`sold` 必须有票」，3.2 只被授权改规则 2（排除已作废票），规则 1 原文未动。结果就是「开场后作废」这一合法终态在报告里长成脏数据。建议文本（`sold` 座位只要存在任意一张票、含已作废，即视为一致）已写进 `spec-3-3-reconciliation-alert.md` 的 `## Spec Change Log`，标注「待确认」；`tests/ops-actions.test.ts` 有一条用例把**当前**口径钉住（改判据时它会红，提示同步）。**未开场的作废不受影响**（座位已回 `available`，R1 不适用）。
+  evidence: 规则 1 的判据原是「`sold` 必须有有效票」，3.2 只被授权改规则 2（排除已作废票），规则 1 原文未动。结果就是「开场后作废」这一合法终态在报告里长成脏数据。建议文本已写进 `spec-3-3-reconciliation-alert.md` 的 `## Spec Change Log`（现标「人方裁定已采纳」），冻结块已按裁定改写；`tests/ops-actions.test.ts` 那条钉住旧口径的用例已**故意翻转**为「不再报出」。**未开场的作废不受影响**（座位已回 `available`，R1 不适用）。同日另加规则 6 `VOIDED_WITHOUT_REFUND` 接住「作废只写了一半」的形态。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-2-force-release-void.md`（Implementation Notes 第 2 条）
   status: open（可选加固，需人方定口径）

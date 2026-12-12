@@ -76,6 +76,11 @@ model Lock {
 }
 
 /// 订单状态（AGENTS.md：全小写枚举字符串）。`closed` 是终态，从 `pending` 只进不退。
+///
+/// **`closed` 是终态而非成因**（D-060）：未支付超时关单（2.5 的扫描器 / 2.2 的 fail 回调）与
+/// 「已退款作废」（3.2 的 `voidTicket`）共用这一个值，两者靠有没有 `refund_record` 行区分 ——
+/// 读到 `closed` 不要反推「一定是超时」，也不要为「已退款」另加枚举值（那会改 2.2 已交付的
+/// 结算判据与 `WHERE status <> 'closed'` 这条偏唯一索引）。
 enum OrderStatus {
   pending
   paid
