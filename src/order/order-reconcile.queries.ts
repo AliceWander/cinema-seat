@@ -1,0 +1,56 @@
+import { prisma } from '../shared/db';
+
+/**
+ * 对账用的两份订单域账本出口（Story 3.3 / FR-14）。
+ *
+ * 对账要读「全部票」与「全部未关单占位」，而既有查询都不可复用：
+ * `findPendingSeatIds` 限本人（`holderId` + 只认 `pending`），`listOrders` / `listTickets` 强制
+ * `holderId` 且分页 —— 拿它们拼全量既慢又会漏行。所以订单域补两个窄列只读函数，
+ * 表所有权不变（`order` / `ticket` 只归订单域），运营域经组合根注入调用。
+ *
+ * **票没有状态列**（`prisma/schema.prisma` 的 `Ticket` 注释）：这里如实只返回键，
+ * 不合成任何「有效 / 失效」语义 —— 3.2 的作废若保留票行，规则 2 需跟着加判据
+ * （已登记 `deferred-work.md`）。
+ */
+
+/** 一张票的定位键：`(showId, seatId)`，与座位状态、锁统一口径。 */
+export interface TicketKey {
+  showId: number;
+  seatId: number;
+}
+
+/** 一份「未关单订单占位」的定位键：同上。 */
+export interface OpenOrderSeatKey {
+  showId: number;
+  seatId: number;
+}
+
+/**
+ * 全部票的键（单查询、窄列）。
+ *
+ * 不排序：报告顺序由 `src/ops/reconcile.service.ts` 统一给出。也不做去重 ——
+ * `@@unique([seatId, showId])` 已保证一座一票，重复键在脏库里才会出现，对账侧的
+ * `(type, showId, seatId)` 去重会把它收敛成一条。
+ */
+export async function listTicketKeys(): Promise<TicketKey[]> {
+  return prisma.ticket.findMany({
+    select: { showId: true, seatId: true },
+  });
+}
+
+/**
+ * 未关单（`pending` / `paid`）订单占用的座位键（单查询、窄列）。
+ *
+ * **两种状态都算占位**（Design Note 3）：订单接管锁时把 `lock.released_at` 置位、座位保持
+ * `locked`，所以「无有效锁但有未关单订单」是正常形态 —— 只算 `pending` 会让每次支付成功后的
+ * 座位被规则 4 误报成「无主的 locked」。
+ *
+ * 不判 `expires_at`：状态是唯一真相（ADR-3 / ADR-4），窗口过期但关单扫描器还没扫到的 `pending`
+ * 订单**仍然付得成**，把它排除会让规则 4 在每次关单慢一拍时报假阳性。
+ */
+export async function listOpenOrderSeatKeys(): Promise<OpenOrderSeatKey[]> {
+  return prisma.order.findMany({
+    where: { status: { in: ['pending', 'paid'] } },
+    select: { showId: true, seatId: true },
+  });
+}

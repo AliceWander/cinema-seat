@@ -1,4 +1,10 @@
 import express, { type ErrorRequestHandler, type RequestHandler } from 'express';
+import {
+  listOpenOrderSeatKeys,
+  listTicketKeys,
+  type OpenOrderSeatKey,
+  type TicketKey,
+} from './order/order-reconcile.queries';
 import { getOrderSweeperStats, type OrderSweeperStats } from './order/order-sweeper';
 import { orderRouter } from './order/order.routes';
 import { paymentRouter } from './order/payment.routes';
@@ -6,10 +12,12 @@ import { queryRouter } from './order/query.routes';
 import { findPendingSeatIds } from './order/query.service';
 import { createHealthRouter } from './ops/health.routes';
 import { createOpsRouter } from './ops/locks.routes';
+import { createReconcileRouter } from './ops/reconcile.routes';
 import { listActiveLocks, countStaleExpiredLocks, type ActiveLockRow } from './seat/lock.queries';
 import { getLockSweeperStats, type LockSweeperStats } from './seat/lock-sweeper';
 import { lockRouter } from './seat/lock.routes';
 import { createSeatMapRouter } from './seat/seat-map.routes';
+import { listSeatStatusRows, type SeatStatusRow } from './seat/seat-reconcile.queries';
 import { config } from './shared/config';
 import { routeNotFound, serializeError } from './shared/errors';
 
@@ -32,7 +40,8 @@ const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
  * 两个 sweeper 恒为 `running=false` —— 「健康应为 200」在 HTTP 层将不可达。测试直接传假 stats，
  * 不启停真定时器（AC8 的「判据用例不依赖真定时器」）。
  *
- * 五个实现对应五条跨域只读依赖：座位图的 `pending`、两组扫描器统计、持锁列表、stale 计数。
+ * 八个实现对应八条跨域只读依赖：座位图的 `pending`、两组扫描器统计、持锁列表、stale 计数，
+ * 以及 3.3 对账的三份账本（座位状态、全部票、未关单占位）。
  */
 export interface AppDeps {
   findPendingSeatIds: (showId: number, holderId: string) => Promise<ReadonlySet<number>>;
@@ -40,6 +49,12 @@ export interface AppDeps {
   getOrderSweeperStats: () => OrderSweeperStats;
   listActiveLocks: (now: Date) => Promise<ActiveLockRow[]>;
   countStaleExpiredLocks: (now: Date) => Promise<number>;
+  /** 3.3 对账：座位真相侧（座位域）。 */
+  listSeatStatusRows: () => Promise<SeatStatusRow[]>;
+  /** 3.3 对账：全部票的键（订单域）。 */
+  listTicketKeys: () => Promise<TicketKey[]>;
+  /** 3.3 对账：未关单（`pending` / `paid`）订单占位的键（订单域）。 */
+  listOpenOrderSeatKeys: () => Promise<OpenOrderSeatKey[]>;
 }
 
 const defaultDeps: AppDeps = {
@@ -48,6 +63,9 @@ const defaultDeps: AppDeps = {
   getOrderSweeperStats,
   listActiveLocks,
   countStaleExpiredLocks,
+  listSeatStatusRows,
+  listTicketKeys,
+  listOpenOrderSeatKeys,
 };
 
 /**
@@ -92,6 +110,20 @@ export function createApp(overrides: Partial<AppDeps> = {}): express.Express {
     '/api/ops',
     createOpsRouter({
       listActiveLocks: deps.listActiveLocks,
+      operatorToken: config.operatorToken,
+    }),
+  );
+
+  // 3.3：手动对账（`POST /api/ops/reconcile`）。同一道令牌闸、同样先 `no-store` 再过闸；
+  // 四份数据的出口分属座位域 / 订单域，**只能在这里拼**（运营域不 import 两域的实现，也不碰表）。
+  // 与 `/locks` 共用同一个挂载点：路径不同（`/locks` vs `/reconcile`），先挂谁无差别。
+  app.use(
+    '/api/ops',
+    createReconcileRouter({
+      listSeatStatusRows: deps.listSeatStatusRows,
+      listActiveLocks: deps.listActiveLocks,
+      listTicketKeys: deps.listTicketKeys,
+      listOpenOrderSeatKeys: deps.listOpenOrderSeatKeys,
       operatorToken: config.operatorToken,
     }),
   );

@@ -1,23 +1,7 @@
-import { Router, type Request } from 'express';
+import { Router } from 'express';
 import type { ActiveLockRow } from '../seat/lock.queries';
-import { operatorUnauthorized } from '../shared/errors';
 import { toActiveLockList } from './locks.service';
-
-/**
- * 运营身份的唯一闸口（Story 3.1 决策 1 / 3.2 复用）。
- *
- * 与观众身份（`X-Client-Id`）是**两套**：观众身份是「同一浏览器、不防伪造」，而持锁列表含全量
- * `holderId`，拿它当运营闸等于把观众接口变成全量泄漏面。所以这里不复用
- * `src/shared/identity.ts` 的任何函数，令牌只从请求头取、与 `config.operatorToken` 全等比对。
- *
- * 无令牌与错令牌走同一个 `operatorUnauthorized()`：响应体与文案逐字节一致，不泄漏「令牌存在性」。
- * 用普通全等而不是常量时间比较：单影院内网演示口径（3.1 决策 3 的裁定），不为此引入时序防护的复杂度。
- */
-const OPERATOR_TOKEN_HEADER = 'X-Operator-Token';
-
-function requireOperator(req: Request, operatorToken: string): void {
-  if (req.get(OPERATOR_TOKEN_HEADER) !== operatorToken) throw operatorUnauthorized();
-}
+import { requireOperator } from './operator-token';
 
 /**
  * 装配运营路由需要的只读依赖。全部由组合根（`src/app.ts`）注入：

@@ -2,7 +2,7 @@
 title: 'Story 3.3 超卖告警与对账（座位 ↔ 锁 ↔ 订单 ↔ 票）'
 type: 'feature'
 created: '2026-12-12'
-status: 'ready-for-dev' # 冻结块 2026-12-12 人方批准（四处裁定全按推荐）；批准后停，待新会话从实现接起
+status: 'done' # 2026-12-12 实现 + 三层评审收官（21/343 全绿）；待人方真机验收
 route: 'dispatch'
 review_loop_iteration: 0
 baseline_commit: '5ae01a3'
@@ -71,15 +71,15 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `src/seat/seat-reconcile.queries.ts` — 新建 `listSeatStatusRows()`（`select { id, showId, status }`，单查询） — 座位域出真相源，ops 不碰表。
-- [ ] `src/order/order-reconcile.queries.ts` — 新建 `listTicketKeys()` 与 `listOpenOrderSeatKeys()`（`status in ('pending','paid')`），均窄列 `select` — 订单域出两份账本。
-- [ ] `src/ops/reconcile.service.ts` — 新建纯函数 `reconcile({ seats, activeLocks, tickets, openOrderSeats, limit })`：四规则、按 `(type,showId,seatId)` 去重排序、`counts` 全量 + 明细截断 — 与路由解耦，可用假数据单测。
-- [ ] `src/ops/operator-token.ts` — 把 `OPERATOR_TOKEN_HEADER` + `requireOperator` 从 `locks.routes.ts` 提取导出（行为不变，`locks.routes.ts` 改 import） — 两个路由共用一道闸，避免复制分叉。
-- [ ] `src/ops/reconcile.routes.ts` — 新建 `createReconcileRouter(deps)`：`POST /reconcile`，先 `no-store` 再令牌闸，读四份数据 → 双扫去抖动 → 不一致时一条摘要 `console.warn`。
-- [ ] `src/app.ts` — `AppDeps` 加 3 个 reader + `defaultDeps` 绑定 + `app.use('/api/ops', createReconcileRouter({...}))`。
-- [ ] `tests/reconcile.test.ts` — 新建：一致零误报（含 `pending` 接管）/ 四类逐条注入 / 四类同时注入的排序去重 / `seatMissing` 孤儿行 / 250→200 截断 / 403 双 body 相同且 reader 零调用（spy）/ 双扫过滤 / DB 抛错 → 500。
-- [ ] `README.md` — 接口段补 `POST /api/ops/reconcile`（curl + 响应字段 + 「只报告不修复」），测试树计数同步。
-- [ ] **反向验证**：① 删规则 1 判据 → 注入用例红；② 令牌闸移到取数之后 → reader 零调用断言红；③ 去掉截断 → 250 条用例红；④ 去掉双扫 → 半态用例红。真跑后回退。
+- [x] `src/seat/seat-reconcile.queries.ts` — 新建 `listSeatStatusRows()`（`select { id, showId, status }`，单查询） — 座位域出真相源，ops 不碰表。
+- [x] `src/order/order-reconcile.queries.ts` — 新建 `listTicketKeys()` 与 `listOpenOrderSeatKeys()`（`status in ('pending','paid')`），均窄列 `select` — 订单域出两份账本。
+- [x] `src/ops/reconcile.service.ts` — 新建纯函数 `reconcile({ seats, activeLocks, tickets, openOrderSeats, limit })`：四规则、按 `(type,showId,seatId)` 去重排序、`counts` 全量 + 明细截断 — 与路由解耦，可用假数据单测。
+- [x] `src/ops/operator-token.ts` — 把 `OPERATOR_TOKEN_HEADER` + `requireOperator` 从 `locks.routes.ts` 提取导出（行为不变，`locks.routes.ts` 改 import） — 两个路由共用一道闸，避免复制分叉。
+- [x] `src/ops/reconcile.routes.ts` — 新建 `createReconcileRouter(deps)`：`POST /reconcile`，先 `no-store` 再令牌闸，读四份数据 → 双扫去抖动 → 不一致时一条摘要 `console.warn`。
+- [x] `src/app.ts` — `AppDeps` 加 3 个 reader + `defaultDeps` 绑定 + `app.use('/api/ops', createReconcileRouter({...}))`。
+- [x] `tests/reconcile.test.ts` — 新建：一致零误报（含 `pending` 接管）/ 四类逐条注入 / 四类同时注入的排序去重 / `seatMissing` 孤儿行 / 250→200 截断 / 403 双 body 相同且 reader 零调用（spy）/ 双扫过滤 / DB 抛错 → 500。
+- [x] `README.md` — 接口段补 `POST /api/ops/reconcile`（curl + 响应字段 + 「只报告不修复」），测试树计数同步。
+- [x] **反向验证**：① 删规则 1 判据 → 注入用例红；② 令牌闸移到取数之后 → reader 零调用断言红；③ 去掉截断 → 250 条用例红；④ 去掉双扫 → 半态用例红。真跑后回退。
 
 **Acceptance Criteria:**
 - AC1 Given 健康数据（`available` / `locked`+有效锁 / `sold`+票 / `locked`+`pending` 接管），When 带正确令牌 `POST /api/ops/reconcile`，Then 200 `status='consistent'`、`total=0`、四类 `counts` 全 0。
@@ -93,11 +93,51 @@ context:
 
 ## Implementation Notes
 
+- **实现与规格一致的三处判据**：① 路由顺序 `no-store` → 令牌闸 → 取数，403 的四个 reader 零调用由 spy 钉住；② 首扫非空才复扫、交集按 `(type, showId, seatId)`，健康路径单扫；③ `counts` 全量、`mismatches` 默认 200 条 + `truncated`。
+- **`type` 的「升序」取字符串字典序**（不是规则编号序）：与 JSON 消费者对 `type` 直接排序的结果一致，比较器用 `<` 而非 `localeCompare`（不受 locale 影响）。同一 `type` 内按 `showId`、`seatId` 数值升序。
+- **路由上没有 limit 开关**：`reconcile({ ..., limit })` 是纯函数的入参（默认 200，单测覆盖 limit=1），`POST /api/ops/reconcile` 恒用默认值 —— 规格只要求「可截断、默认 200」，多一个没人设的依赖参数只会变成第二个口径。
+- **告警是一条摘要 `console.warn`**（total / truncated / counts / 最多 10 条样本），不逐条打：规格 Approach 写「对每条打结构化告警日志」、Tasks 写「一条摘要」，按更具体的 Tasks 落地。
+- **种子数据不是健康数据**：`prisma/seed.ts` 直接写 80/10/6 的 `seat.status` 而没有锁 / 票账本（1.3 登记遗留），所以刚种完库对账会报 10 条 `LOCKED_SEAT_WITHOUT_OWNER` + 6 条 `SOLD_WITHOUT_TICKET`。这不是误报，README 已写明「先真锁几把 / 真下单再验 consistent」。
+- **验证**：`npm run typecheck` 干净；`npm test` 21 文件 / 343 项全绿（既有 322 + 新增 21，评审 patch 补 4 例）。反向验证四条按 AC 列表真跑后回退（① 8 红、② 1 红、③ 2 红、④ 2 红），确认每条用例都有反例能力；评审后另由实现侧对 `closed` 不占位与规则 2/3 状态分支各做一次变异验证（放宽 `where` / 收窄判据 → 对应用例变红）。
+- **主控复核（2026-12-12）**：独立重跑 `npm run typecheck` 干净、`npm test` 21/343 全绿；并自行抽验反向验证③（把 `DEFAULT_MISMATCH_LIMIT` 临时改成 `Infinity`）→ `tests/reconcile.test.ts` 1 红（250 条用例），回退后复绿，"截断"这条判据确有反例能力。
+- **规格内部措辞偏差（不改 AC 原文）**：AC5 写"三个 reader 零调用"，实际注入的是**四个** reader（座位 / 有效锁 / 票 / 未关单占位）。用例按"四个全零调用"断言 —— 对 AC5 的语义是更强的超集，不视为不满足。原文留给人方决定是否修订。
+
 ## Spec Change Log
 
 （暂无）
 
 ## Review Triage Log
+
+三轮评审（盲审 / 边界 / 验证缺口）合并去重后，逐条裁定如下。`action` 列：`patch` 已在实现内修、
+`defer` 已登记 `deferred-work.md`、`false` 与「按规则驳回」不修。
+
+| # | 来源 | 主张（压缩） | 裁定 | 依据 |
+|---|---|---|---|---|
+| 1 | 盲审 #1 / 边界 #1 / 盲审 #8 | 四条不变式没有「订单 ↔ 座位」这条边：`paid` 订单 + 座位 `available` + 无票 → 四类全 0；3.2 作废若「删票 + 放座 + 订单仍 `paid`」同样全 0 | `low` · **defer** | 事实成立：`reconcile.service.ts` 只在 `sold`/`locked` 两个座位状态上判，`openOrderSeats` 仅供规则 4 用（`seat.status === 'locked'` 分支）。但四条规则是冻结块逐条列出的、人方 2026-12-12 批准的范围，第五条规则属意图变更，本故事不擅自加。已登记为 3.2 落地前必须回答的债 |
+| 2 | 盲审 #2 | `counts` 标称「全量真值」实为两扫交集计数，被去抖动滤掉的条数无出口 | `false` | 「全量真值」在 spec 与 README 的上下文里对照的是**截断**（`counts` 不受 `limit` 影响），不是对照去抖动；被滤掉的行按定义是「两次扫描不都成立」的未确认态，计入即是误报。README:137 与 `toReport` 注释都写明了这层 |
+| 3 | 盲审 #3 / 边界 #6 | 冻结块 Approach 写「对每条打结构化告警日志」，实现只打一条摘要 + 10 条样本；且 `## Spec Change Log` 仍为「（暂无）」 | `low` · **按规则驳回** | 事实成立，且 `## Tasks` 明写「一条摘要 `console.warn`」，spec 内部本就两说，实现按更具体的一条。修法是改冻结块文本（人方所有），按评审规则「fix 是编辑本 spec」不修 —— 已在 Summary 里提交人方定夺，不自行改原文 |
+| 4 | 盲审 #4 | ADR-5 写「定时对账默认关闭、e2e/demo 可开」，spec 直接「不加开关」，偏离未登记 | `false` | 偏离**已登记**：spec 的「决策记录」第二条即人方裁定「不做定时对账、不加 `RECONCILE_INTERVAL_MS`」。ADR-5 的「默认关闭」在本故事的口径下等价于「不实现定时器」，无 e2e 消费者，故不构成未登记偏离 |
+| 5 | 盲审 #5 | README 基线 317 + 新增 17 ≠ 339，spec 却称既有 322，计数自相矛盾 | `false` | 317 是 3.1 评审加 5 例后残留的旧数（`sprint-status.yaml` 的 3.1 注释记的是 322）。实跑 `npm test` = 21 文件 / 339 项，`tests/reconcile.test.ts` 17 项，322 + 17 = 339 自洽；本 diff 把 README 从旧值 317 改正为 339 |
+| 6 | 盲审 #6 / 验证缺口 other | `sprint-status.yaml` 仍 `in-progress`，spec 已 `in-review` | `low` · **patch**（主控自改） | 事实成立，属工作流记账滞后；评审收尾时把 `3-3` 置 `review` 并更新 `last_updated` |
+| 7 | 盲审 #7 | `deferred-work.md:210` 承诺「3.3 对账时一并回答」的占用视图（`total` 口径偏低），3.3 未答 | `low` · **defer** | 事实成立：对账报告只给 `scanned` 行数，不构成「当前占用视图」。但该视图不属本故事意图（FR-14 是四类不变式），另登记一条把承诺转交 3.2 |
+| 8 | 盲审 #9 | README:227/229 仍写「不做对账告警（3.3）」，与 133/393 冲突 | `low` · **patch** | 事实成立（3.1 / 2.5 段的历史范围句在 3.3 落地后读起来像「还没做」）。最小修法：补「（3.3 已交付）」括注，不改历史叙述 |
+| 9 | 盲审 #10 | README 的 `consistent` 示例在种子库不可复现 | `false` | 同一次 diff 已在 README:61 写明「种子直接写 `seat.status`、刚种完会报 10 + 6 条，要看 `consistent` 先真锁 / 真下单」。示例与前置条件在同一节相邻，claim 被 disprove |
+| 10 | 盲审 #11 | 未说明「过期但未释放的锁算有效锁」（`listActiveLocks(now)` 的 `now` 不参与过滤） | `false` | 冻结块定义即「有效锁（`released_at IS NULL`）」，`now` 不过滤是遵意。`reconcile.routes.ts:65` 的注释也已写明「对账的锁侧不判过期，`now` 仅为出口签名一致」 |
+| 11 | 盲审 #12 / 边界 #5 | `express.json()` 在令牌闸前：匿名 + 坏 JSON → 400（非 403）且无 `no-store` | `low` · **defer** | 事实成立（`src/app.ts:82` 全局装 body parser，路由内才过闸）。但这是**全仓 POST 端点的既有性质**（下单 / 支付同样如此），非本故事引入；对账端点本不接受任何 body，泄漏面为零。合并进「body parser 与身份闸的顺序」一条债 |
+| 12 | 盲审 #13 / 边界 #3 | 四份全表读取无语句级超时、无单飞；慢库挂住请求与连接池，并发 POST 成倍放大 | `low` · **defer** | 事实成立，属**已在案的同类债**：1.3 第 1 轮评审 #14「扫描器的两处批量查询没有语句级超时」仍是 open。单影院手动端点的量级由 Design Note 1 明确接受。按同一口径合并登记，不在此故事内单独开阈值 |
+| 13 | 盲审 #14 | 告警仅一行 `console.warn`，不含 `checkedAt` / 耗时 / `scanned`，且故事名「告警」却无通知通道 | `low` · **patch**（通知通道部分 `false`） | 通知通道确实不存在于仓库、也非本故事范围（Approach 只要求「结构化告警日志」）。但收包缺 `checkedAt` / `scanned` 属实：运维拿到一条摘要无法判断新鲜度与扫描规模，补两个字段 |
+| 14 | 盲审 #15 | 排序口径只在 Implementation Notes，README 未写，消费者易排出另一种序 | `false` | README:138（本次新增）原文即「明细按 `type`/`showId`/`seatId` 升序、同一键只出现一次」，claim 被 disprove |
+| 15 | 盲审 #16 / 验证缺口 #1 #2 | 用例矩阵未钉住若干判据分支：`closed` 订单不算占位、规则 2/3 的另一种非法座位状态、`intersectMismatches` 的「第二扫优先」、跨类截断取哪 200 条 | `medium` · **patch** | 验证缺口层已实跑证伪：把 `listOpenOrderSeatKeys` 的 `where` 改成 `{}`（`closed` 也算占位）、把规则 2/3 收窄成只认单一状态，**两轮都 21/339 全绿** —— 判据被改坏而无保护。这类脏数据（关单未放座 / 作废票 / 竞态锁）恰是 FR-14 存在的理由，属真缺口 |
+| 16 | 盲审 #17 | `## Review Triage Log` 为空、`review_loop_iteration: 0`，与「进入三层评审」不符 | `false` | 评审尚未开始时的初始状态，本表即其结果 |
+| 17 | 盲审 #18 | 同一 `/api/ops` 前缀挂两个 router，`operatorToken` 注入两次，未来前缀级中间件要加两遍 | `low` · **defer** | 事实成立（`app.ts:110` 与 `:121`）。`/locks` 与 `/reconcile` 路径不重叠，当前无行为影响；合并成一个 ops 路由要动 3.1 的装配，留给 3.2 一起做更省 |
+| 18 | 边界 #2 | `toReport` 未归一化 `limit`（负数 / 0 / NaN / 小数） | `false` | 不可达：唯一生产调用方是路由（恒用默认 200），另一处是单测（传 1）。spec 明确「路由上没有 limit 开关」，不引入无人能设的参数校验 |
+| 19 | 边界 #4 | 复扫抛错时首扫已命中的不一致随 500 一起丢弃 | `low` · **按规则驳回** | 事实成立，但 500 本身是响亮失败（AC7 明写「绝不伪装成一致」），运维重试即可；为罕见路径先打一次 warn 会造出「同一请求两次告警」的新歧义，修法不是直接纠正 |
+| 20 | 验证缺口 other | `reconcile()` 在生产路径无消费者，路由自己拼三段，同一语义两份编排 | `false` | 三段（`collectMismatches` / `intersectMismatches` / `toReport`）是路由的真实编排，`reconcile()` 是它们的纯函数包装、且是 `## Tasks` 点名要的「可用假数据单测」的入口。加规则只改 `collectMismatches` 一处，不存在两份实现 |
+| 21 | 验证缺口 other | `.env.example:5` 与 `src/shared/config.ts:68` 仍写运营令牌只服务 `GET /api/ops/locks` | `low` · **patch** | 事实成立，本 diff 只扩了 README。两处注释改成「运营接口（`/api/ops/*`）」 |
+
+**本次 patch 汇总**：① 测试补四组判据（`closed` 订单不占位、规则 2/3 各补另一种非法状态、`intersectMismatches` 第二扫优先、跨类截断取法）；② 告警摘要补 `checkedAt` / `scanned`；③ `.env.example` 与 `config.ts` 注释改「运营接口」；④ README 两处历史范围句补「（3.3 已交付）」；⑤ `sprint-status.yaml` 置 `review`。
+
+**defer 汇总**：见 `deferred-work.md` 的「Deferred from: 3.3 评审（2026-12-12）」。
 
 ## 决策记录（2026-12-12 人方裁定，四处全按推荐）
 

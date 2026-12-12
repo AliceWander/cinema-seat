@@ -217,3 +217,36 @@
   status: open（**3.2 落地时必须先解**）
   summary: `ticket` 表没有失效列，3.2 的作废若「保留票行 + 把座位释放为 available」，3.3 的规则 2（`TICKET_WITHOUT_SOLD_SEAT`）会把每一张作废票报成不一致 —— 对账从此常态误报。
   evidence: `prisma/schema.prisma:139-155` 的 `Ticket` 只有 `id/orderId/showId/seatId/holderId/createdAt`，无 `voided_at`；而 `tests/module-boundary` 与 3.3 的 `Always` 都禁止 3.3 自己改 schema。二选一：3.2 加 `voided_at`（新迁移）并让规则 2 排除已作废票，或 3.2 作废直接删票行（则规则 2 无需改）。选哪条决定 3.3 的实现是否需要跟着改判据。
+
+## Deferred from: 3.3 评审（2026-12-12，三层 21 条裁定）
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Triage #1，盲审 #1 / 边界 #1 / 盲审 #8 合并）
+  status: open（**3.2 的作废口径必须先回答**）
+  summary: 四条不变式没有「订单 ↔ 座位」这条边：`paid` 订单 + 座位 `available`/`locked` + 无票时四类全为 0，对账报 `consistent`。
+  evidence: `src/ops/reconcile.service.ts` 只遍历 `seat.status` 的两个分支（`sold` 查票、`locked` 查锁与未关单占位），`openOrderSeats` 只在规则 4 里当「有主」用，从不反向检查「订单占着的座位是否仍可选」。这正是「已 `closed` 收 success 回调只 409、不落退款」（2.2 条，见上方）在库中的可见形态之一，以及 3.2 作废「删票行 + 释放座位 + 订单仍 `paid`」的形态。**3.3 不加第五条规则**：四条规则是冻结块逐条列出、人方批准的范围，加规则属意图变更。3.2 定作废口径时必须同时回答「要不要一条 `ORDER_ON_SELLABLE_SEAT`」，否则作废出来的数据对账看不见。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Triage #7）
+  status: open（原条目「3.3 对账时一并回答」的承诺未兑现，转交 3.2）
+  summary: 3.1 登记的「持锁列表 `total` 是未释放锁数、不等于被占座位数」需要一个「当前占用视图」，3.3 的手动对账没提供它。
+  evidence: 对账报告只有 `scanned` 四个行数与不一致明细，没有「按场次汇总 available / locked / sold / 被订单接管」这种可当占用率用的输出；`total` 口径问题因此仍然悬空。3.3 读的四份快照已包含所需的全部数据，补一个只读汇总端点成本很低，但那是独立交付面（会新增响应契约，属新故事而非 3.3 的微调）。3.2 落地时若已经在对账里加规则，可顺手把这个汇总一并给出。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Triage #11，盲审 #12 / 边界 #5 合并）
+  status: open（全仓 POST 端点的共性，非 3.3 引入）
+  summary: `express.json()` 是 app 级、装在所有路由之前，于是「匿名 + 不可解析 JSON 体」的 POST 直接得到 body-parser 的 400（且该回包没有 `no-store`），连身份闸都走不到。
+  evidence: `src/app.ts:82` 的 `app.use(express.json())` 在 `createOpsRouter` / `createReconcileRouter` / 订单与支付路由之前。对账端点本不接受任何 body，泄漏面为零，所以不是本条要修的理由；真正的隐患是它与「403 只用于身份、400 只用于参数」的语义口径不一致，且未来任何「先鉴权后解析」的需求都要绕开这一层。修法（按路径跳过解析 / 改 raw / body-parser 错误也回 `no-store`）会同时影响 2.x 的三条写路径，属一次跨故事改造，需单独立项。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Triage #12，盲审 #13 / 边界 #3 合并）
+  status: open（与上方 1.3 第 1 轮评审 #14「扫描器的两处批量查询没有语句级超时」同类）
+  summary: 对账的四份全表读取既无语句级超时也无单飞：慢库或连接池占满时一次请求可远超前端预算，并发 POST 会成倍放大全表扫描。
+  evidence: `src/ops/reconcile.routes.ts` 的 `readSnapshot` 用 `Promise.all` 直接调四个 reader，没有 `set_config('statement_timeout', ...)`（`src/seat/lock-sweeper.ts` 已有先例），也没有「同一时刻只允许一份在途快照」的合并。票表随售出永久增长，3.1 的「上限 = 限购 × 座位数」论证不适用于它，复扫命中时成本再翻一倍。单影院手动端点的量级由 spec 的 Design Note 1 明确接受，故本条按「量级证据到齐再改」处理（FR-11 的实测口径）。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Triage #17，盲审 #18）
+  status: open（3.2 落地时顺手合并）
+  summary: `app.ts` 在同一个 `/api/ops` 前缀上挂了两个 router，`operatorToken` 与 `listActiveLocks` 各注入两次；将来要加前缀级中间件得写两遍。
+  evidence: `src/app.ts:110`（`createOpsRouter`）与 `:121`（`createReconcileRouter`）。当前无行为影响：`/locks` 与 `/reconcile` 路径不重叠，Express 顺序无关。合并成一个 ops 路由要动 3.1 的装配与其测试（9 例），单独为它开一轮改动收益不抵风险；3.2 必然还要往 `src/ops/` 加路由，届时一并收口成一个 `createOpsRouter` 更省。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Triage #3，盲审 #3 / 边界 #6 合并）
+  status: open（**等人方裁定，spec 冻结块原文未动**）
+  summary: 冻结块 Approach 写「对每条打结构化告警日志」，实现与其 Tasks 一致地只打**一条摘要**（`total` / `truncated` / `counts` / `checkedAt` / `scanned` / 最多 10 条样本）。两处文本互相矛盾。
+  evidence: spec 的 `<frozen-after-approval>` 内 Approach 段与 `## Tasks` 的「一条摘要 `console.warn`」直接冲突；实现选了更具体的一条，并在 Implementation Notes 记录，按 AGENTS 的纪律未改冻结块原文。按评审规则「fix 是编辑本 spec」不予修改，但这属于「冻结块与实现不一致」，需人方在两种处置里选一：① 人方改冻结块为「一条摘要 + 样本」，② 实现改为逐条结构化日志（大库上会刷屏，需配采样上限）。
+

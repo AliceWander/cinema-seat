@@ -65,7 +65,7 @@ export const config = {
   port: resolvePort(process.env.PORT),
   databaseUrl: resolveDatabaseUrl(process.env.DATABASE_URL),
   /**
-   * 运营接口（`GET /api/ops/locks`）的静态令牌：请求头 `X-Operator-Token` 必须与它**全等**。
+   * 运营接口（`/api/ops/*`）的静态令牌：请求头 `X-Operator-Token` 必须与它**全等**。
    *
    * 3.1 的裁定是「单运营账号 = 一个静态令牌」（3.2 的强制回收复用同一道闸）：观众身份走
    * `X-Client-Id` 且不防伪造，运营视角必须另立一套，否则清掉 localStorage 换个 id 就能看到全量持锁。
