@@ -61,6 +61,6 @@ development_status:
 
   epic-3: in-progress
   3-1-lock-monitoring: done        # 实现 + 三层评审 24 条裁定 + 人方真机验收通过（2026-12-12：/health 200 ok、两 sweeper 每秒 1 轮、ops 列表 403×2/200、真锁 3 座 total:3 且 remainingSeconds 递减、卸锁归零）
-  3-2-force-release-void: backlog
-  3-3-reconciliation-alert: review  # 实现 + 三层评审 21 条裁定（5 patch / 5 defer / 其余 false 或按规则驳回），21 文件 343 项全绿；待人方真机验收
+  3-2-force-release-void: backlog # spec-3-2 草案已出（2026-12-12），五处待确认决策在 Open Questions；批后置 ready-for-dev
+  3-3-reconciliation-alert: done  # 实现 + 三层评审 21 条裁定；人方委托代跑真机验收通过（2026-12-12 11:35：/health 200 ok、403 双分支同体、种子 16=10+6 逐条命中、真锁/真支付不产生误报）
   epic-3-retrospective: optional
