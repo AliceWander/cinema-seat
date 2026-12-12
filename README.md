@@ -41,35 +41,6 @@
 | B | 杨金晓 | 2601027147 | `yangjinxiao1` | 实现与交付：史诗拆分、规则书、前两个史诗与测试、前端、实验 A、运营域、复盘 |
 
 - **共同部分**：实验选题，`decision-log.md`（62 条）与各 spec 的评审台账由两人共同维护；README 两边都有提交。
-- **交叉评审**：规划产物由 B 逐条审阅（评审发现写回 spec 的台账），实施产物由 A 终审；否决与实质修改逐条记在 `decision-log.md`。
-
-### 3.1 里程碑主讲
-
-| 里程碑 | 主讲 | 负责讲清的内容 |
-|---|---|---|
-| M1 选题 pitch + 简报评审 | A | 问题陈述、目标用户、成功度量、v1 范围与三条 Non-Goals |
-| M2 架构答辩 | A | 5 条 ADR 的取舍与**被否决的备选**、状态机单一入口、并发正确性为何必须落在数据库 |
-| M3 可运行 demo | B | 座位图并发互斥（两窗口抢同一座）、锁到期自动回收、锁座实时监控 |
-| M4 终期演示 | A 主线，B 补实验结论 | 强制释放与作废、对账六条不变式、实验 A 的六项度量与「难度相当性不成立」、五项复盘度量 |
-
-### 3.2 Git 贡献分布（可复核）
-
-统计口径：`main` 全历史截至 **`512c005`**（102 次提交）——该提交是代码与规划产物的封口点，其后的提交只含交付文档与会话导出，不计入。行数由 `--numstat` 累加，排除 BMAD 一次性安装目录。
-
-| 指标 | B `yangjinxiao1` | A `AliceWander` |
-|---|---|---|
-| 提交数 | 83（81.4%） | 19（18.6%） |
-| 增 / 删行（排除 `.claude/skills`、`.workbuddy`） | +31 738 / −2 155 | +3 910 / −276 |
-| 一次性安装内容（非本组编写） | — | +41 662（`.claude/skills/`，BMAD 34 个 skill 的第三方内容） |
-
-复核命令（在 `512c005` 上执行，输出即上表）：
-
-```bash
-git shortlog -sn 512c005
-git log 512c005 --author=yangjinxiao1 --pretty=tformat: --numstat -- . ':(exclude).claude/skills' ':(exclude).workbuddy' | awk 'NF==3 && $3 !~ /^\.claude\// {a+=$1;d+=$2} END{print "+"a" / -"d}'
-```
-
-> 提交数差距的成因：实现阶段由子代理按 spec 产出代码后由 B 落库并逐轮修复，A 的工作集中在规划产物与终审——两者的判断都沉淀在 `decision-log.md` 与各 spec 的台账里，只是 A 的产出以文档提交为主。分工不按"谁写得多"分，而按"谁对哪一段负责"分。
 
 ## 4. AI 使用声明（必交）
 
@@ -85,9 +56,12 @@ git log 512c005 --author=yangjinxiao1 --pretty=tformat: --numstat -- . ':(exclud
 - 未由 AI 代做的部分：选题、范围取舍、四条 ADR 的最终选择、全部否决判定、实验设计、真机验收、全部交付文档的终稿。
 
 **关键会话记录**
-- 导出正文：`docs/ai-sessions/`（16 个会话，2026-12-10 → 2026-12-12；保留指令原文与回复正文，剔除工具往返与系统注入块，索引见该目录 `README.md`）
 - 原始会话：`~/.workbuddy/projects/D-code-cinema-seat/*.jsonl` 与 `~/.workbuddy/projects/D-code/*.jsonl`（本地，不入库——含全部工具调用原文，单会话最大 8 MB）
-- 归档入口：`_bmad-output/experiments/experiment-A/`（协议 + 实测记录）、各 spec 的 `Review Triage Log`（逐条发现的处置）、`decision-log.md`（每条决策的触发与依据）
+- 入库的会话证据（按用途分散在各产物里，逐条可查）：
+  - **评审发现与处置** → 各 `spec-*.md` 的 `## Review Triage Log`（16 个单元 434 条，逐条标 patch / defer / false）
+  - **决策的触发、否决与事后验证** → `decision-log.md`（62 条）
+  - **实验 A 的封存条件、实测与归因** → `_bmad-output/experiments/experiment-A/`（`protocol.md` / `record.md` / `claims-Y.md`）
+  - **交付单元与状态** → `_bmad-output/implementation-artifacts/sprint-status.yaml`
 
 ## 5. 启动步骤
 
@@ -399,7 +373,7 @@ COMMIT;
 
 ## 5.1 演示录屏
 
-`meeting_01.mp4`（仓库根目录，74 MB）——10 分钟演示，按本节的启动步骤从干净库起跑，覆盖：
+`demo-10min.mp4`（仓库根目录，74 MB）——10 分钟演示，按本节的启动步骤从干净库起跑，覆盖：
 
 1. 启动与种子状态（96 座：80 available / 10 locked / 6 sold）
 2. 两个窗口抢同一座位：一个变灰，一个收到「已被选择」
@@ -498,9 +472,7 @@ cinema-seat/
 │   └── seat-contract.test.ts ✅ 座位状态枚举契约（后端 enum ↔ web 类型 ↔ CSS）
 ├── decision-log.md          ✅ 人机决策日志（62 条，其中 29 条否决/实质修改）
 ├── retrospective.md         ✅ 复盘报告（五项度量 + 实验 A 结论 + 实验 B 说明）
-├── meeting_01.mp4           ✅ 10 分钟演示录屏（见 §5.1）
-└── docs/
-    └── ai-sessions/         ✅ AI 会话导出（16 个会话正文 + 索引 README，见 §4）
+└── demo-10min.mp4           ✅ 10 分钟演示录屏（见 §5.1）
 ```
 
 `src/ops` 自 Story 3.1 起已建（监控部分：持锁列表 + `/health` 聚合健康），3.3 补了对账（手动端点、只报告不修复），3.2 补了强制释放与作废两**条**写入口（合成一个 router 后 `/api/ops` 只挂一次）；`tests/e2e` 未建 —— 端到端链路（真锁 → 真下单 → 真支付 → 作废 → 对账）以真库手测走通并录入 §5.1 的演示录屏，自动化侧由 `tests/` 下真库集成测试与 jsdom 组件测试覆盖。目录命名以架构脊柱的 Structural Seed 为准；`src/order` 自 Story 2.1 起已建，2.2 补齐了「统一回调 + mock 网关 + 票表」，2.5 补了超时关单，2.6 补了订单 / 票两条只读查询。现有六条写路径：由持锁座位下单（2.1）、支付结算（2.2，success / fail）、网关发起支付（2.2，三态）、超时关单（2.5）、运营强制释放（3.2）、运营作废（3.2，含退款登记）。3.1 **不新增写路径**：它是纯读故事；3.3 同样不新增写路径（`POST` 只是触发一次只读扫描，不做定时、不做修复）。
