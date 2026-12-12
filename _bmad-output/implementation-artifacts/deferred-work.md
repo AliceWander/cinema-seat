@@ -214,14 +214,14 @@
 ## Deferred from: 3.3 spec 规划（2026-12-12）
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Design Note 5）
-  status: open（**3.2 落地时必须先解**）
+  status: resolved（Story 3.2：加 `ticket.voided_at` + 规则 2 排除已作废票，见下「Deferred from: 3.2 强制释放与作废」）
   summary: `ticket` 表没有失效列，3.2 的作废若「保留票行 + 把座位释放为 available」，3.3 的规则 2（`TICKET_WITHOUT_SOLD_SEAT`）会把每一张作废票报成不一致 —— 对账从此常态误报。
   evidence: `prisma/schema.prisma:139-155` 的 `Ticket` 只有 `id/orderId/showId/seatId/holderId/createdAt`，无 `voided_at`；而 `tests/module-boundary` 与 3.3 的 `Always` 都禁止 3.3 自己改 schema。二选一：3.2 加 `voided_at`（新迁移）并让规则 2 排除已作废票，或 3.2 作废直接删票行（则规则 2 无需改）。选哪条决定 3.3 的实现是否需要跟着改判据。
 
 ## Deferred from: 3.3 评审（2026-12-12，三层 21 条裁定）
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Triage #1，盲审 #1 / 边界 #1 / 盲审 #8 合并）
-  status: open（**3.2 的作废口径必须先回答**）
+  status: resolved（Story 3.2 追加规则 5 `ORDER_ON_SELLABLE_SEAT`，人方 2026-12-12 11:31 批准「要，纳入 3.2」）
   summary: 四条不变式没有「订单 ↔ 座位」这条边：`paid` 订单 + 座位 `available`/`locked` + 无票时四类全为 0，对账报 `consistent`。
   evidence: `src/ops/reconcile.service.ts` 只遍历 `seat.status` 的两个分支（`sold` 查票、`locked` 查锁与未关单占位），`openOrderSeats` 只在规则 4 里当「有主」用，从不反向检查「订单占着的座位是否仍可选」。这正是「已 `closed` 收 success 回调只 409、不落退款」（2.2 条，见上方）在库中的可见形态之一，以及 3.2 作废「删票行 + 释放座位 + 订单仍 `paid`」的形态。**3.3 不加第五条规则**：四条规则是冻结块逐条列出、人方批准的范围，加规则属意图变更。3.2 定作废口径时必须同时回答「要不要一条 `ORDER_ON_SELLABLE_SEAT`」，否则作废出来的数据对账看不见。
 
@@ -241,7 +241,7 @@
   evidence: `src/ops/reconcile.routes.ts` 的 `readSnapshot` 用 `Promise.all` 直接调四个 reader，没有 `set_config('statement_timeout', ...)`（`src/seat/lock-sweeper.ts` 已有先例），也没有「同一时刻只允许一份在途快照」的合并。票表随售出永久增长，3.1 的「上限 = 限购 × 座位数」论证不适用于它，复扫命中时成本再翻一倍。单影院手动端点的量级由 spec 的 Design Note 1 明确接受，故本条按「量级证据到齐再改」处理（FR-11 的实测口径）。
 
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Triage #17，盲审 #18）
-  status: open（3.2 落地时顺手合并）
+  status: resolved（Story 3.2 合并成 `src/ops/ops.routes.ts` 的单个 `createOpsRouter`，`/api/ops` 只挂一次）
   summary: `app.ts` 在同一个 `/api/ops` 前缀上挂了两个 router，`operatorToken` 与 `listActiveLocks` 各注入两次；将来要加前缀级中间件得写两遍。
   evidence: `src/app.ts:110`（`createOpsRouter`）与 `:121`（`createReconcileRouter`）。当前无行为影响：`/locks` 与 `/reconcile` 路径不重叠，Express 顺序无关。合并成一个 ops 路由要动 3.1 的装配与其测试（9 例），单独为它开一轮改动收益不抵风险；3.2 必然还要往 `src/ops/` 加路由，届时一并收口成一个 `createOpsRouter` 更省。
 
@@ -250,3 +250,19 @@
   summary: 冻结块 Approach 写「对每条打结构化告警日志」，实现与其 Tasks 一致地只打**一条摘要**（`total` / `truncated` / `counts` / `checkedAt` / `scanned` / 最多 10 条样本）。两处文本互相矛盾。
   evidence: spec 的 `<frozen-after-approval>` 内 Approach 段与 `## Tasks` 的「一条摘要 `console.warn`」直接冲突；实现选了更具体的一条，并在 Implementation Notes 记录，按 AGENTS 的纪律未改冻结块原文。按评审规则「fix 是编辑本 spec」不予修改，但这属于「冻结块与实现不一致」，需人方在两种处置里选一：① 人方改冻结块为「一条摘要 + 样本」，② 实现改为逐条结构化日志（大库上会刷屏，需配采样上限）。**人方 2026-12-12 11:25 选了 ①**：Approach 改为「一条摘要 + 少量样本」，Tasks 不动，Spec Change Log 按人方指示未加条目（授权直接记录在 Implementation Notes 与 Triage #3）。
 
+## Deferred from: 3.2 强制释放与作废（2026-12-12）
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-2-force-release-void.md`（Implementation Notes「已知后果」）
+  status: open（**待人方裁定 3.3 的规则 1 是否也认「已作废票」**）
+  summary: 已开场作废的座位（票已失效、座位仍 `sold`）会被 3.3 的规则 1 报成 `SOLD_WITHOUT_TICKET` —— 每次开场后退票都会留下一条「不一致」，直到有人手动复核。
+  evidence: 规则 1 的判据是「`sold` 必须有票」，3.2 只被授权改规则 2（排除已作废票），规则 1 原文未动。结果就是「开场后作废」这一合法终态在报告里长成脏数据。建议文本（`sold` 座位只要存在任意一张票、含已作废，即视为一致）已写进 `spec-3-3-reconciliation-alert.md` 的 `## Spec Change Log`，标注「待确认」；`tests/ops-actions.test.ts` 有一条用例把**当前**口径钉住（改判据时它会红，提示同步）。**未开场的作废不受影响**（座位已回 `available`，R1 不适用）。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-2-force-release-void.md`（Implementation Notes 第 2 条）
+  status: open（可选加固，需人方定口径）
+  summary: 「未开场作废但座位已不在 `sold`」时选择**不回滚**（票仍作废、退款仍登记、`seatReleased: false`），而不是像 `settlePayment` 那样整笔回滚报 409。
+  evidence: 回滚会让运营永远处置不了这张异常票 —— 而「异常票无路可退」正是 FR-13 要解决的问题。代价是这种脏库形态下 AC4 的「座位回 `available`」不成立，且只有一条 `console.warn` 留痕（审计行的 `outcome` 仍记 `applied`，因为它描述的是「作废这一动作生效了」）。若要更严格，可给 `ops_action_log.outcome` 增加第二个取值（如 `applied_seat_skipped`）并让测试断言它 —— 那要改审计的语义契约，属独立小故事。
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-3-reconciliation-alert.md`（Triage #7）
+  status: open（3.2 未顺手补「当前占用视图」）
+  summary: 3.1 的「持锁列表 `total` 不等于被占座位数」所需的占用汇总视图仍然没有出口。
+  evidence: 3.2 只按要求动了作废与两条写入口，没有新增只读汇总端点（新增响应契约属独立交付面，不该塞进写路径的故事）。所需数据在 3.3 的四份快照里已经齐了，补一个只读汇总成本仍然很低。

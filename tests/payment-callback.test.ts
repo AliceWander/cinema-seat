@@ -706,7 +706,7 @@ describe('结算的事务预算（statement_timeout，NFR-1）', () => {
 });
 
 describe('ticket 表的结构与索引（ADR-4 / NFR-4 / FR-11）', () => {
-  it('索引形状：UNIQUE (order_id) 与 UNIQUE (seat_id, show_id)', async () => {
+  it('索引形状：UNIQUE (order_id) 与 UNIQUE (seat_id, show_id) WHERE voided_at IS NULL', async () => {
     const rows = await prisma.$queryRaw<{ indexname: string; indexdef: string }[]>`
       SELECT indexname, indexdef FROM pg_indexes
       WHERE schemaname = 'public' AND tablename = 'ticket'
@@ -714,12 +714,15 @@ describe('ticket 表的结构与索引（ADR-4 / NFR-4 / FR-11）', () => {
     `;
     const byName = new Map(rows.map((row) => [row.indexname, row.indexdef]));
 
-    // 「一单一票」：幂等键 order_id 的物理兜底。
+    // 「一单一票」：幂等键 order_id 的物理兜底，仍是**全量**唯一（作废不放开补开第二张票）。
     expect(byName.get('ticket_order_id_key')).toContain('UNIQUE');
     expect(byName.get('ticket_order_id_key')).toContain('(order_id)');
-    // 「一座一票」：超卖的最终闸（全量唯一，不是偏索引）。
-    expect(byName.get('ticket_seat_id_show_id_key')).toContain('UNIQUE');
-    expect(byName.get('ticket_seat_id_show_id_key')).toContain('(seat_id, show_id)');
+    // 「一座一**有效**票」（Story 3.2）：作废后座位可再售，故全量唯一改成偏唯一；
+    // 旧的 `ticket_seat_id_show_id_key` 已由 3.2 的迁移 DROP，不能再回来。
+    expect(byName.get('ticket_seat_id_show_id_key')).toBeUndefined();
+    expect(byName.get('ticket_seat_show_voided_key')).toContain('UNIQUE');
+    expect(byName.get('ticket_seat_show_voided_key')).toContain('(seat_id, show_id)');
+    expect(byName.get('ticket_seat_show_voided_key')).toContain('voided_at IS NULL');
   });
 
   it('查票索引：holder_id 单列索引存在且不是唯一（FR-11 的 WHERE 正是它）', async () => {
@@ -735,13 +738,15 @@ describe('ticket 表的结构与索引（ADR-4 / NFR-4 / FR-11）', () => {
     expect(indexdef).not.toContain('UNIQUE');
   });
 
-  it('票表不存金额、不存状态：列就是 order_id / show_id / seat_id / holder_id / created_at', async () => {
+  it('票表不存金额、不存三态状态：列就是 order_id / show_id / seat_id / holder_id / created_at / voided_at', async () => {
     const rows = await prisma.$queryRaw<{ column_name: string }[]>`
       SELECT column_name FROM information_schema.columns
       WHERE table_schema = 'public' AND table_name = 'ticket'
       ORDER BY column_name
     `;
     // NFR-5：金额的唯一真相是 order.amount_cents；票上冗余一份就有第二个真相（3.3 对账无法裁）。
+    // Story 3.2：只有 `voided_at` 这一个失效事实（可空时间戳），没有 `status` 三态列 ——
+    // 「有效 / 已作废」是不可逆的一次性事实，三态枚举会造出没有事实来源的中间态。
     expect(rows.map((row) => row.column_name)).toEqual([
       'created_at',
       'holder_id',
@@ -749,6 +754,7 @@ describe('ticket 表的结构与索引（ADR-4 / NFR-4 / FR-11）', () => {
       'order_id',
       'seat_id',
       'show_id',
+      'voided_at',
     ]);
   });
 

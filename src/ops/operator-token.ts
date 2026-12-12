@@ -13,6 +13,9 @@ import { operatorUnauthorized } from '../shared/errors';
  *
  * Story 3.3 把它从 `locks.routes.ts` 提出来：两个运营路由共用同一道闸，避免「改了一处忘了另一处」
  * 让两者对「什么算运营」产生分歧。行为不变。
+ *
+ * Story 3.2 起四条运营路由（`/locks`、`/reconcile`、强制释放、作废）统一挂在
+ * `src/ops/ops.routes.ts` 的同一个 `createOpsRouter` 上，闸只有一个调用点。
  */
 export const OPERATOR_TOKEN_HEADER = 'X-Operator-Token';
 

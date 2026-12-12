@@ -6,8 +6,15 @@ import { config } from '../src/shared/config';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../prisma/migrations', import.meta.url));
 
-/** 1.3 的到期扫描偏索引。它只写在迁移 SQL 里（schema.prisma 看不到），必须显式校验。 */
-const REQUIRED_INDEX = 'lock_expires_at_active_idx';
+/**
+ * 只写在迁移 SQL 里的偏索引（schema.prisma 表达不了，`db push` 会按 schema 重建索引把它们丢掉）。
+ * 每条都必须显式校验，否则「迁移记录齐全」会掩盖「索引已不在」—— 索引与性能断言随之失真。
+ *
+ * - `lock_expires_at_active_idx`：1.3 的到期扫描（`(expires_at) WHERE released_at IS NULL`）。
+ * - `ticket_seat_show_voided_key`：3.2 的「一座一**有效**票」（`(seat_id, show_id) WHERE voided_at IS NULL`）。
+ *   丢掉它，作废后的座位不但卖不出去（旧全量唯一已 DROP），还会失去「同座不能有两张有效票」的闸。
+ */
+const REQUIRED_INDEXES = ['lock_expires_at_active_idx', 'ticket_seat_show_voided_key'] as const;
 
 /** 磁盘上的迁移目录名（跳过 `migration_lock.toml` 这类文件）。 */
 function migrationsOnDisk(): string[] {
@@ -49,15 +56,15 @@ async function migrationState(): Promise<MigrationState> {
   return { kind: 'ok', applied: applied.map((row) => row.migration_name) };
 }
 
-/** 偏索引是否真的在库里（`db push` 会按 schema 重建索引，把它悄悄删掉）。 */
-async function hasRequiredIndex(): Promise<boolean> {
+/** 库里现存哪几个需要的偏索引（`db push` 会按 schema 重建索引，把它们悄悄删掉）。 */
+async function findRequiredIndexes(): Promise<Set<string>> {
   // 查 pg_indexes 而不是 to_regclass：后者按「关系名」匹配，同名表/视图也会命中，
-  // 这里要确认的是一条真正的索引。
+  // 这里要确认的是真正的索引。
   const rows = await prisma.$queryRaw<{ indexname: string }[]>`
     SELECT indexname FROM pg_indexes
-    WHERE schemaname = 'public' AND indexname = ${REQUIRED_INDEX}
+    WHERE schemaname = 'public' AND indexname = ANY(${[...REQUIRED_INDEXES]})
   `;
-  return rows.length > 0;
+  return new Set(rows.map((row) => row.indexname));
 }
 
 /**
@@ -133,12 +140,16 @@ export async function setup(): Promise<void> {
 
   // 差集为空也不代表索引在：`db push` 会把偏索引按 schema 重建掉，而迁移名早已记录在案。
   // 这里再查一次，缺了就明确报错 —— 否则索引断言会以「索引不存在」的形式在某个用例里偶然暴露。
-  if (!(await hasRequiredIndex())) {
+  const present = await findRequiredIndexes();
+  const missing = REQUIRED_INDEXES.filter((name) => !present.has(name));
+  if (missing.length > 0) {
     throw new Error(
-      `[tests] 迁移记录齐全，但偏索引 ${REQUIRED_INDEX} 不存在。\n` +
+      `[tests] 迁移记录齐全，但偏索引 ${missing.join(', ')} 不存在。\n` +
         '多半是有人跑过 `prisma db push`，它按 schema.prisma 重建索引时把只写在迁移 SQL 里的索引删掉了。\n' +
         '恢复方式（任选）：\n' +
-        `  a) psql -c 'CREATE INDEX IF NOT EXISTS "${REQUIRED_INDEX}" ON "lock"("expires_at") WHERE "released_at" IS NULL';\n` +
+        '  a) 按缺失的那条手工重建（形状见对应迁移 SQL）：\n' +
+        `     lock_expires_at_active_idx（1.3）：psql -c 'CREATE INDEX IF NOT EXISTS "lock_expires_at_active_idx" ON "lock"("expires_at") WHERE "released_at" IS NULL';\n` +
+        `     ticket_seat_show_voided_key（3.2）：psql -c 'CREATE UNIQUE INDEX IF NOT EXISTS "ticket_seat_show_voided_key" ON "ticket"("seat_id", "show_id") WHERE "voided_at" IS NULL';\n` +
         '  b) `npx prisma migrate reset --force` 后重跑测试（会清空数据）。',
     );
   }

@@ -215,3 +215,60 @@ describe('运营域边界（Story 3.1：ops 只读、只靠组合根注入）', 
     }
   });
 });
+
+/**
+ * Story 3.2：两条运营写入口把「编排」与「写实现」分在两个域里。
+ *
+ * 越界形态很具体：运营路由为了省一层注入，直接 `import { forceReleaseSeat } from '../seat/...'`
+ * —— 它照样能跑、行为测试全绿，但运营域从此能拿到座位域的写路径，依赖方向与「写命令由组合根注入」
+ * 同时失效。第三个域（`src/shared/`）是唯一允许被所有域依赖的地方，所以审计写入口落在那里，
+ * 而不是 `src/ops/`。
+ */
+describe('运营写入口的边界（Story 3.2：编排在 ops、写在各自域）', () => {
+  const OPS_WRITE_IMPORTS = [
+    /from\s+['"][^'"]*\/seat\/force-release\.service['"]/,
+    /from\s+['"][^'"]*\/order\/void-ticket\.service['"]/,
+    /import\s*\(\s*['"][^'"]*\/(?:seat\/force-release|order\/void-ticket)\.service['"]/,
+  ];
+
+  it('运营域对两条写实现只允许 `import type`（值导入 = 绕过了组合根注入）', () => {
+    const files = readModule('ops').map((file) => ({
+      path: file.path,
+      text: withoutTypeOnlyImports(file.text),
+    }));
+
+    for (const pattern of OPS_WRITE_IMPORTS) {
+      const found = hits(files, pattern);
+      expect(found, `运营域值导入了写实现：\n${found.join('\n')}`).toEqual([]);
+    }
+  });
+
+  it('两条写实现确实落在各自域（不是被搬进 `src/ops/`）', () => {
+    for (const relative of ['seat/force-release.service.ts', 'order/void-ticket.service.ts']) {
+      expect(readFileSync(join(SRC, relative), 'utf8').length).toBeGreaterThan(0);
+    }
+    const opsFiles = readdirSync(join(SRC, 'ops'));
+    expect(opsFiles).not.toContain('force-release.service.ts');
+    expect(opsFiles).not.toContain('void-ticket.service.ts');
+  });
+
+  it('审计的唯一写入口在 `src/shared/audit.ts`，两域都经它写、运营域不直接写表', () => {
+    // 两域都要落审计：放进 `src/ops/` 就会逼着座位域 / 订单域反向依赖运营域（上一条测试要拦的）。
+    const audit = readFileSync(join(SRC, 'shared/audit.ts'), 'utf8');
+    expect(audit).toContain('opsActionLog.create');
+
+    // 只有 `writeOpsAudit` 能碰 `ops_action_log` 的模型访问：任何一处直接 `tx.opsActionLog.x`
+    // 都会让「每次处置恰一行、且与处置同事务」这条契约出现第二个写入点。
+    const directWrites = hits(
+      [...readModule('seat'), ...readModule('order'), ...readModule('ops')],
+      /(?:prisma|tx|client)\.opsActionLog\.[a-zA-Z]/,
+    );
+    expect(directWrites, `绕过了 writeOpsAudit 直接写审计表：\n${directWrites.join('\n')}`).toEqual([]);
+
+    // 两域都真的在用这个入口（正向锚点：删掉调用会让上面那条「没有第二个写入点」空成立）。
+    for (const module of ['seat', 'order']) {
+      const found = hits(readModule(module), /writeOpsAudit\(/);
+      expect(found.length, `${module} 域没有调用 writeOpsAudit`).toBeGreaterThan(0);
+    }
+  });
+});

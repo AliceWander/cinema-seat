@@ -45,6 +45,12 @@ export const API_ERROR_CODES = {
   // 运营接口（Story 3.1）：缺 `X-Operator-Token` 或令牌不匹配（403）。两者同码同文案 ——
   // 前端不该（也无法）据此区分「没配令牌」与「令牌错了」。观众界面不使用该接口，仅留契约副本。
   OPERATOR_UNAUTHORIZED: 'OPERATOR_UNAUTHORIZED',
+  // 运营作废（Story 3.2）：票不存在（404）。已作废不是错误 —— 它是幂等 200（`alreadyVoided`）。
+  TICKET_NOT_FOUND: 'TICKET_NOT_FOUND',
+  // 运营强制释放（Story 3.2）：座位上有未关单的订单（409）。先处置订单，不要释放座位。
+  ORDER_HOLDS_SEAT: 'ORDER_HOLDS_SEAT',
+  // 运营强制释放（Story 3.2）：座位被未过期的有效锁持着（409）。等扫描器 / 等观众取消，不算卡死。
+  LOCK_NOT_EXPIRED: 'LOCK_NOT_EXPIRED',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;

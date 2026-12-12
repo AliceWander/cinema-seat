@@ -131,25 +131,87 @@ model Order {
 /// **不存金额**：`ticket → order.amount_cents` 是金额的唯一来源（NFR-5）。票上再冗余一份就有
 /// 第二个真相，Story 3.3 对账时无法判断该信哪一个。
 ///
-/// 两道物理闸（本 schema 能表达的**全量**唯一，故直接写在模型上，不走迁移里的手写偏索引）：
+/// 物理闸（**唯一**的一处仍能由 schema 表达，故直接写在模型上）：
 /// - `@@unique([orderId])`：一单一票，也是回调幂等的物理兜底（ADR-4 的幂等键 = `order_id`）；
 ///   撞 P2002 说明这张订单已出过票，按幂等成功返回（见 `src/order/payment.service.ts`）。
-/// - `@@unique([seatId, showId])`：一座一票，防止同一座位被两张订单各出一张票（超卖的最终闸）。
-/// 两条都在迁移 `20261211200000_add_ticket` 里以 `UNIQUE` 索引落库。
+///   保持**全量**唯一：作废不放开「补开第二张票」，一单永远只有一张票（spec Design Note 5）。
+/// - 一座一**有效**票：`UNIQUE (seat_id, show_id) WHERE voided_at IS NULL`。Story 3.2 之前这里是
+///   `@@unique([seatId, showId])`（全量），作废后座位可再次售出，全量唯一会把
+///   「历史作废票 + 新票」误拒，故在迁移
+///   `20261212120000_add_ticket_void_and_refund` 里 DROP 旧索引并改建偏唯一索引
+///   `ticket_seat_show_voided_key`。**schema 表达不了偏索引**，所以这一行刻意不写在这里 ——
+///   `prisma db push` 会按 schema 重建索引、把它丢掉（`tests/global-setup.ts` 会当场发现）。
 model Ticket {
-  id        Int      @id @default(autoincrement())
+  id        Int       @id @default(autoincrement())
   /// 幂等键（ADR-4）。
-  orderId   Int      @map("order_id")
-  showId    Int      @map("show_id")
-  seatId    Int      @map("seat_id")
+  orderId   Int       @map("order_id")
+  showId    Int       @map("show_id")
+  seatId    Int       @map("seat_id")
   /// 持票人：与 `order.holder_id` 同源（下单时的 `X-Client-Id`），出票时从订单抄来。
-  holderId  String   @map("holder_id")
-  createdAt DateTime @default(now()) @map("created_at")
+  holderId  String    @map("holder_id")
+  /// 作废时刻（Story 3.2 / FR-13）：非空即「这张票已失效」，此后不参与对账规则 2、
+  /// 也不占「一座一有效票」的唯一槽位。票行本身一律保留（不作删除，历史可追）。
+  voidedAt  DateTime? @map("voided_at")
+  createdAt DateTime  @default(now()) @map("created_at")
 
   @@unique([orderId])
-  @@unique([seatId, showId])
   /// 「我的票」按持票人查（FR-11，Story 2.6 的 `WHERE holder_id = ?`）。
   /// 不是唯一约束：一个人在同一场次可以有多张票（不同座位）。
   @@index([holderId])
   @@map("ticket")
+}
+
+/// 退款状态（Story 3.2）：v1 只有「已登记」一态。
+///
+/// 为什么不加 `refunded`：真实退款回调不在范围（PRD §4 FR-13「决定」），没有任何事实来源能
+/// 把一条记录推进到「已退」。枚举先只留单值，是为了让「退款登记」这件事有稳定的类型名，
+/// 而不是拿一个裸字符串当状态。
+enum RefundStatus {
+  registered
+}
+
+/// 退款登记（Story 3.2 / FR-13）。作废票时在**同一事务**里插一行，此后不再改。
+///
+/// 金额只取 `order.amount_cents`（整数分，NFR-5），不重算价格、不读请求体 ——
+/// 票上不存金额，这里也不制造第二个真相。
+///
+/// `ticketId` 唯一：作废幂等的物理兜底（并发作废同一张票恰一次写入，另一侧撞 P2002 后回读本行）。
+/// `@@unique([ticketId])` 能由 schema 表达，故直接写在这里（与 `ticket.orderId` 不同，不需要手写偏索引）。
+/// 不建外键、不设反向关系：与 lock / order / ticket 同口径。
+/// `createdAt` 就是退款时间轴（D-054：不为 `order` 补 `paid_at`，本表足够回答时间）。
+model RefundRecord {
+  id          Int          @id @default(autoincrement())
+  /// 幂等键（唯一）。
+  ticketId    Int          @map("ticket_id")
+  /// 退款金额的来源：作废时从该订单抄来并定格。
+  orderId     Int          @map("order_id")
+  /// 整数分（NFR-5）。
+  amountCents Int          @map("amount_cents")
+  status      RefundStatus @default(registered)
+  createdAt   DateTime     @default(now()) @map("created_at")
+
+  @@unique([ticketId])
+  @@map("refund_record")
+}
+
+/// 运营处置审计（Story 3.2 / FR-13「每一步留痕可追溯」）。
+///
+/// **只有实际生效的操作才写行**：幂等重放（`alreadyReleased` / `alreadyVoided`）不落行 ——
+/// 否则「重复点两次」会被读成两次处置。写入点唯一：`src/shared/audit.ts` 的 `writeOpsAudit`，
+/// 由座位域 / 订单域各自的写事务调用（两个域都不得 import `src/ops/`，故它落在 `src/shared/`）。
+///
+/// 目标 id 按域分列（座位域 `show_id` / `seat_id`，订单域 `ticket_id`），不压成字符串：
+/// 复盘与运营面板都还要按它们过滤。`outcome` 目前恒为 `applied`，留给将来「部分生效」的区分。
+model OpsActionLog {
+  id        Int      @id @default(autoincrement())
+  /// `force_release` / `void_ticket`（见 `src/shared/audit.ts` 的 `OpsAction`）。
+  action    String
+  showId    Int?     @map("show_id")
+  seatId    Int?     @map("seat_id")
+  ticketId  Int?     @map("ticket_id")
+  outcome   String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([action, createdAt])
+  @@map("ops_action_log")
 }

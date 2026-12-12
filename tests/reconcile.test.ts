@@ -1,7 +1,11 @@
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
-import { listOpenOrderSeatKeys, listTicketKeys } from '../src/order/order-reconcile.queries';
+import {
+  listOpenOrderSeatKeys,
+  listTicketKeys,
+  type TicketKey,
+} from '../src/order/order-reconcile.queries';
 import {
   collectMismatches,
   intersectMismatches,
@@ -29,6 +33,7 @@ const OPERATOR_TOKEN = 'test-operator-token';
 const ZERO_COUNTS = {
   ACTIVE_LOCK_ON_UNLOCKED_SEAT: 0,
   LOCKED_SEAT_WITHOUT_OWNER: 0,
+  ORDER_ON_SELLABLE_SEAT: 0,
   SOLD_WITHOUT_TICKET: 0,
   TICKET_WITHOUT_SOLD_SEAT: 0,
 };
@@ -41,7 +46,8 @@ interface KeyRow {
 interface Snapshot {
   seats: SeatStatusRow[];
   activeLocks: ActiveLockRow[];
-  tickets: KeyRow[];
+  /** Story 3.2 起票带作废态：规则 2 只对有效票说话。 */
+  tickets: TicketKey[];
   openOrderSeats: KeyRow[];
 }
 
@@ -88,8 +94,8 @@ function healthySnapshot(): Snapshot {
     ],
     activeLocks: [lockOf(1, 11)],
     tickets: [
-      { showId: 1, seatId: 12 },
-      { showId: 1, seatId: 14 },
+      { showId: 1, seatId: 12, voided: false },
+      { showId: 1, seatId: 14, voided: false },
     ],
     openOrderSeats: [
       { showId: 1, seatId: 13 },
@@ -166,14 +172,14 @@ describe('逐条注入 R1–R4（AC2，矩阵行 2）', () => {
     },
     {
       rule: 'R2 有票但座位不是 sold',
-      inject: (snapshot) => snapshot.tickets.push({ showId: 1, seatId: 11 }),
+      inject: (snapshot) => snapshot.tickets.push({ showId: 1, seatId: 11, voided: false }),
       type: 'TICKET_WITHOUT_SOLD_SEAT',
       key: { showId: 1, seatId: 11 },
     },
     {
       // 判据是「座位存在且 status ≠ sold」，不只盯 `locked`：`available` 座位带票同样是脏数据。
       rule: 'R2 有票但座位是 available',
-      inject: (snapshot) => snapshot.tickets.push({ showId: 1, seatId: 10 }),
+      inject: (snapshot) => snapshot.tickets.push({ showId: 1, seatId: 10, voided: false }),
       type: 'TICKET_WITHOUT_SOLD_SEAT',
       key: { showId: 1, seatId: 10 },
     },
@@ -231,9 +237,9 @@ describe('四类同时注入：排序与去重（AC3）', () => {
     snapshot.seats.push({ id: 20, showId: 2, status: 'sold' });
     snapshot.seats.push({ id: 21, showId: 1, status: 'locked' });
     snapshot.seats.push({ id: 30, showId: 2, status: 'available' });
-    snapshot.tickets.push({ showId: 1, seatId: 11 });
+    snapshot.tickets.push({ showId: 1, seatId: 11, voided: false });
     // 脏库才会有的重复票行：同一 (showId, seatId) 只应报一条。
-    snapshot.tickets.push({ showId: 1, seatId: 11 });
+    snapshot.tickets.push({ showId: 1, seatId: 11, voided: false });
     snapshot.activeLocks.push(lockOf(2, 30));
 
     const response = await post(appWith(snapshot).app);
@@ -243,6 +249,7 @@ describe('四类同时注入：排序与去重（AC3）', () => {
     expect(body.counts).toEqual({
       ACTIVE_LOCK_ON_UNLOCKED_SEAT: 1,
       LOCKED_SEAT_WITHOUT_OWNER: 1,
+      ORDER_ON_SELLABLE_SEAT: 0,
       SOLD_WITHOUT_TICKET: 1,
       TICKET_WITHOUT_SOLD_SEAT: 1,
     });
@@ -291,7 +298,7 @@ describe('孤儿行：seatMissing（Design Note 4）', () => {
     const snapshot: Snapshot = {
       seats: [],
       activeLocks: [lockOf(7, 701)],
-      tickets: [{ showId: 7, seatId: 700 }],
+      tickets: [{ showId: 7, seatId: 700, voided: false }],
       openOrderSeats: [],
     };
 
@@ -377,9 +384,9 @@ describe('双扫去抖动（AC6，Design Note 2）', () => {
   it('不一致只存在于首扫（读之间刚好有提交）：最终不报，且确实复扫了一次', async () => {
     const seats: SeatStatusRow[] = [{ id: 1, showId: 1, status: 'sold' }];
     const listTicketKeysSpy = vi
-      .fn<() => Promise<KeyRow[]>>()
+      .fn<() => Promise<TicketKey[]>>()
       .mockResolvedValueOnce([]) // 首扫：票还不可见 → 命中规则 1
-      .mockResolvedValueOnce([{ showId: 1, seatId: 1 }]); // 复扫：票已可见 → 不再命中
+      .mockResolvedValueOnce([{ showId: 1, seatId: 1, voided: false }]); // 复扫：票已可见 → 不再命中
 
     const app = createApp({
       listSeatStatusRows: vi.fn(async () => seats),
@@ -486,7 +493,7 @@ describe('双扫交集（纯函数）', () => {
         { id: 6, showId: 1, status: 'available' },
       ],
       activeLocks: [lockOf(1, 5)],
-      tickets: [{ showId: 1, seatId: 6 }],
+      tickets: [{ showId: 1, seatId: 6, voided: false }],
       openOrderSeats: [],
     };
 
@@ -499,6 +506,7 @@ describe('双扫交集（纯函数）', () => {
     expect(report.counts).toEqual({
       ACTIVE_LOCK_ON_UNLOCKED_SEAT: 1,
       LOCKED_SEAT_WITHOUT_OWNER: 1,
+      ORDER_ON_SELLABLE_SEAT: 0,
       SOLD_WITHOUT_TICKET: 3,
       TICKET_WITHOUT_SOLD_SEAT: 1,
     });
@@ -641,7 +649,7 @@ describe('真库 + 真查询（SQL 形状与组合根接线）', () => {
     expect(statusById.get(takeoverSeat)).toBe('locked');
 
     const tickets = await listTicketKeys();
-    expect(tickets).toContainEqual({ showId, seatId: soldSeat });
+    expect(tickets).toContainEqual({ showId, seatId: soldSeat, voided: false });
 
     const openOrderSeats = await listOpenOrderSeatKeys();
     expect(openOrderSeats).toContainEqual({ showId, seatId: soldSeat });
@@ -672,5 +680,85 @@ describe('真库 + 真查询（SQL 形状与组合根接线）', () => {
     // counts 与 total/明细的关系在全库口径下同样成立。
     expect(Object.values(body.counts).reduce((sum, value) => sum + value, 0)).toBe(body.total);
     expect(body.mismatches.length).toBe(Math.min(body.total, 200));
+  });
+});
+
+/**
+ * Story 3.2：作废与对账两处判据的耦合。
+ *
+ * 作废同时动了三个账本（票 `voided_at`、退款行、订单 `closed`）和一个状态（座位可选 / 仍 sold），
+ * 对账若不同步就会「每退一张票报一条假阳性」，或者反过来把「退掉的座位已有人买、订单却还开着」
+ * 这种真不一致放过去。
+ */
+describe('Story 3.2：规则 2 排除已作废票、规则 5 检出可售座位上的未关单（纯函数）', () => {
+  it('未作废票 + available 座位 → R2 照报（判据没被放宽）', () => {
+    const mismatches = collectMismatches({
+      seats: [{ id: 1, showId: 1, status: 'available' }],
+      activeLocks: [],
+      tickets: [{ showId: 1, seatId: 1, voided: false }],
+      openOrderSeats: [],
+    });
+
+    expect(mismatches).toEqual([{ type: 'TICKET_WITHOUT_SOLD_SEAT', showId: 1, seatId: 1 }]);
+  });
+
+  it('已作废票 + available 座位 → 零不一致（作废的正常终态，不是脏数据）', () => {
+    const snapshot: Omit<Snapshot, never> = {
+      seats: [{ id: 1, showId: 1, status: 'available' }],
+      activeLocks: [],
+      tickets: [{ showId: 1, seatId: 1, voided: true }],
+      openOrderSeats: [],
+    };
+
+    expect(collectMismatches(snapshot)).toEqual([]);
+    expect(reconcile(snapshot).status).toBe('consistent');
+  });
+
+  it('作废后的完整终态（票 voided + 座位 available + 订单 closed）→ consistent，total=0', () => {
+    // `openOrderSeats` 只含未关单订单：作废把订单置 closed，所以这里本就不该出现该座位。
+    const report = reconcile({
+      seats: [{ id: 1, showId: 1, status: 'available' }],
+      activeLocks: [],
+      tickets: [{ showId: 1, seatId: 1, voided: true }],
+      openOrderSeats: [],
+    });
+
+    expect(report.status).toBe('consistent');
+    expect(report.total).toBe(0);
+    expect(report.counts).toEqual(ZERO_COUNTS);
+  });
+
+  it('R5：`paid` 订单 + 座位 available → ORDER_ON_SELLABLE_SEAT（作废只放座、不关单的形态）', () => {
+    const mismatches = collectMismatches({
+      seats: [{ id: 1, showId: 1, status: 'available' }],
+      activeLocks: [],
+      // 票已作废：R2 不管它，只有 R5 能检出这条不一致（3.3 评审 #1 的原始缺口）。
+      tickets: [{ showId: 1, seatId: 1, voided: true }],
+      openOrderSeats: [{ showId: 1, seatId: 1 }],
+    });
+
+    expect(mismatches).toEqual([{ type: 'ORDER_ON_SELLABLE_SEAT', showId: 1, seatId: 1 }]);
+  });
+
+  it('R5 零误报：`pending` / `paid` 订单 + 座位 locked（接管形态）不报', () => {
+    const mismatches = collectMismatches({
+      seats: [{ id: 1, showId: 1, status: 'locked' }],
+      activeLocks: [],
+      tickets: [],
+      openOrderSeats: [{ showId: 1, seatId: 1 }],
+    });
+
+    expect(mismatches).toEqual([]);
+  });
+
+  it('R5 的边界：座位行缺失（孤儿订单）不算「可售座位上挂着订单」', () => {
+    const mismatches = collectMismatches({
+      seats: [],
+      activeLocks: [],
+      tickets: [],
+      openOrderSeats: [{ showId: 9, seatId: 901 }],
+    });
+
+    expect(mismatches).toEqual([]);
   });
 });

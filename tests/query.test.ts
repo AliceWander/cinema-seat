@@ -144,6 +144,8 @@ interface TicketItem {
   showId: number;
   seatId: number;
   createdAt: string;
+  /** Story 3.2：作废态由 `GET /api/tickets` 承载（不新建验票端点）。 */
+  voided: boolean;
   show: { title: string; startsAt: string } | null;
   seat: { rowLabel: string; colLabel: string } | null;
 }
@@ -495,6 +497,7 @@ describe('GET /api/tickets', () => {
       'seatId',
       'show',
       'showId',
+      'voided',
     ]);
 
     const byOrder = new Map(body.items.map((item) => [item.orderId, item]));
@@ -508,10 +511,13 @@ describe('GET /api/tickets', () => {
     expect(first?.seat).toEqual({ rowLabel: seat1.rowLabel, colLabel: seat1.colLabel });
     expect(Number.isNaN(Date.parse(first?.createdAt ?? ''))).toBe(false);
 
-    // 票上没有金额、没有状态：金额的唯一真相是 order.amount_cents（NFR-5），票表也没有状态列。
+    // 票上没有金额、没有状态机：金额的唯一真相是 order.amount_cents（NFR-5），票只有
+    // 「有效 / 已作废」这一个布尔（Story 3.2），不是三态 status。
     const serialized = JSON.stringify(body);
     expect(serialized).not.toContain('amountCents');
     expect(serialized).not.toContain('"status"');
+    // 有效票恒为 false：作废是唯一会把它变 true 的路径。
+    expect(body.items.every((item) => item.voided === false)).toBe(true);
     expect(serialized).not.toContain(holder);
   });
 

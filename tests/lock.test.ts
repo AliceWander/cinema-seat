@@ -414,7 +414,8 @@ describe('transitionSeat：座位状态机唯一入口', () => {
     const rejected: ReadonlyArray<Pick<SeatTransition, 'from' | 'to'>> = [
       { from: 'available', to: 'sold' }, // 不经持锁直接售卖（FR-5 明文举例）
       { from: 'available', to: 'available' }, // from === to
-      { from: 'sold', to: 'available' },
+      // 3.2 之后 `sold → available` 是白名单内的跃迁（作废未开场的票），改用另一条仍非法的边。
+      { from: 'sold', to: 'locked' },
       { from: 'locked', to: 'locked' },
     ];
 
@@ -448,5 +449,25 @@ describe('transitionSeat：座位状态机唯一入口', () => {
 
     // 过了白名单、但库里状态已不符（并发败者 / 状态已变）：条件更新影响 0 行 → false。
     await expect(move(toSold, 'locked', 'sold')).resolves.toBe(false);
+  });
+
+  it('Story 3.2：`sold → available` 是白名单内的跃迁（只有作废未开场的票会用它）', async () => {
+    const id = showId;
+    if (id === null) throw new Error('测试夹具未就绪');
+
+    const voided = await makeSeat(id, 'T', '4', 'sold');
+    const moved = await prisma.$transaction((client) =>
+      transitionSeat(client, { seatId: voided, showId: id, from: 'sold', to: 'available' }),
+    );
+    expect(moved).toBe(true);
+
+    const stored = await prisma.seat.findUnique({ where: { id: voided }, select: { status: true } });
+    expect(stored?.status).toBe('available');
+
+    // 反向：座位已不在 sold 时照旧判 false（条件更新影响 0 行），不会把 available 再「释放」一次。
+    const again = await prisma.$transaction((client) =>
+      transitionSeat(client, { seatId: voided, showId: id, from: 'sold', to: 'available' }),
+    );
+    expect(again).toBe(false);
   });
 });

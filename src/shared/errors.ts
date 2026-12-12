@@ -67,6 +67,22 @@ export const ErrorCodes = {
    * 与观众身份 `X-Client-Id` 是两套 —— 观众身份不防伪造，不能拿来当运营闸。
    */
   OPERATOR_UNAUTHORIZED: 'OPERATOR_UNAUTHORIZED',
+  /**
+   * 运营作废（Story 3.2）：`ticketId` 无对应票行（404）。
+   * 不给「已被作废」留第二个码：已作废是幂等 200（`alreadyVoided`），不是错误。
+   */
+  TICKET_NOT_FOUND: 'TICKET_NOT_FOUND',
+  /**
+   * 运营强制释放（Story 3.2）：座位被未关单（`pending` / `paid`）订单占着（409）。
+   * 与 `LOCK_NOT_EXPIRED` 分开：那条是「等扫描器 / 等观众取消」，这条是「订单还活着，先处置订单」——
+   * 两者的正确动作不同，运营界面不能只给一句「冲突」。
+   */
+  ORDER_HOLDS_SEAT: 'ORDER_HOLDS_SEAT',
+  /**
+   * 运营强制释放（Story 3.2）：座位被一把**未过期**的有效锁持着（409）。
+   * 未过期不构成卡死 —— 运营该等扫描器或让观众自行取消，而不是替观众释放。
+   */
+  LOCK_NOT_EXPIRED: 'LOCK_NOT_EXPIRED',
   NOT_FOUND: 'NOT_FOUND',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
 } as const;
@@ -174,6 +190,42 @@ export function operatorUnauthorized(): AppError {
     ErrorCodes.OPERATOR_UNAUTHORIZED,
     403,
     '运营令牌缺失或不匹配，无法访问运营接口',
+  );
+}
+
+/**
+ * 运营作废：票不存在（404，Story 3.2）。
+ * 与支付入口的 `orderNotFound` 同口径：文案只回显入参 id，不泄漏任何票面内容。
+ */
+export function ticketNotFound(ticketId: number): AppError {
+  return new AppError(ErrorCodes.TICKET_NOT_FOUND, 404, `票不存在：${ticketId}`);
+}
+
+/**
+ * 运营强制释放：座位被一把未过期的有效锁持着（409，Story 3.2）。
+ *
+ * 这个码的含义是「**现在**不该由运营动手」：锁没到期就不算卡死，等扫描器回收或让观众自己取消
+ * 都会自然解决。文案给出可执行动作，避免运营反复重试。
+ */
+export function lockNotExpired(seatId: number): AppError {
+  return new AppError(
+    ErrorCodes.LOCK_NOT_EXPIRED,
+    409,
+    `座位 ${seatId} 仍被一把未过期的有效锁持有，请等待其到期或由观众自行取消`,
+  );
+}
+
+/**
+ * 运营强制释放：座位被未关单（`pending` / `paid`）订单占着（409，Story 3.2）。
+ *
+ * 与 `LOCK_NOT_EXPIRED` 分开是因为处置动作不同：订单还活着，先处置订单（作废 / 关单），
+ * 而不是释放座位 —— 释放会把「有人可能要付钱」的座位直接卖给下一个人。
+ */
+export function orderHoldsSeat(seatId: number): AppError {
+  return new AppError(
+    ErrorCodes.ORDER_HOLDS_SEAT,
+    409,
+    `座位 ${seatId} 上存在未关单的订单，无法强制释放`,
   );
 }
 

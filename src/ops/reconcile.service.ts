@@ -1,7 +1,8 @@
+import type { TicketKey } from '../order/order-reconcile.queries';
 import type { SeatStatusRow } from '../seat/seat-reconcile.queries';
 
 /**
- * 对账的四条不变式（Story 3.3 / FR-14）。
+ * 对账的五条不变式（Story 3.3 / FR-14，规则 5 由 3.2 追加）。
  *
  * 这个文件**只做纯集合运算**：输入是四份已经取好的只读快照（座位状态 / 有效锁 / 全部票 /
  * 未关单占位），输出分类计数与明细。一个 ORM 都不碰、不读时钟、不写日志 —— 路由负责取数与告警，
@@ -11,15 +12,17 @@ import type { SeatStatusRow } from '../seat/seat-reconcile.queries';
  */
 
 /**
- * 四类不一致。
+ * 五类不一致。
  *
- * 命名与冻结块的四条规则一一对应（顺序即规则编号）：
+ * 命名与冻结块的不变式一一对应（顺序即规则编号）：
  * 1. `SOLD_WITHOUT_TICKET` —— `status='sold'` 但无对应票；
- * 2. `TICKET_WITHOUT_SOLD_SEAT` —— 有票但座位存在且 `status≠'sold'`；
+ * 2. `TICKET_WITHOUT_SOLD_SEAT` —— 有**有效**票但座位存在且 `status≠'sold'`；
  * 3. `ACTIVE_LOCK_ON_UNLOCKED_SEAT` —— 有效锁（`released_at IS NULL`）但座位存在且 `status≠'locked'`；
- * 4. `LOCKED_SEAT_WITHOUT_OWNER` —— `status='locked'` 但既无有效锁、也无未关单订单占位。
+ * 4. `LOCKED_SEAT_WITHOUT_OWNER` —— `status='locked'` 但既无有效锁、也无未关单订单占位；
+ * 5. `ORDER_ON_SELLABLE_SEAT` —— 未关单（`pending` / `paid`）订单的座位存在且 `status='available'`
+ *    （3.2 作废的连锁：订单若不关，退掉的座位会一边被人卖、一边挂着未完成订单）。
  *
- * 逐条独立计数、不合并成一句「不一致」：处置动作不同（补票 / 查票 / 释放锁 / 找订单），
+ * 逐条独立计数、不合并成一句「不一致」：处置动作不同（补票 / 查票 / 释放锁 / 找订单 / 查订单），
  * 合并之后就只剩「有人得去看一眼」。
  */
 export const MISMATCH_TYPES = [
@@ -27,6 +30,7 @@ export const MISMATCH_TYPES = [
   'TICKET_WITHOUT_SOLD_SEAT',
   'ACTIVE_LOCK_ON_UNLOCKED_SEAT',
   'LOCKED_SEAT_WITHOUT_OWNER',
+  'ORDER_ON_SELLABLE_SEAT',
 ] as const;
 
 export type MismatchType = (typeof MISMATCH_TYPES)[number];
@@ -59,8 +63,8 @@ export interface ReconcileInput {
   seats: readonly SeatStatusRow[];
   /** 有效锁（`released_at IS NULL`）：`listActiveLocks` 的行天然满足本形状。 */
   activeLocks: readonly SeatKey[];
-  /** 全部票的键（票无状态列）。 */
-  tickets: readonly SeatKey[];
+  /** 全部票的键，带作废态（`TicketKey.voided`）：已作废的票不参与规则 2（3.2）。 */
+  tickets: readonly TicketKey[];
   /** 未关单（`pending` / `paid`）订单占位的键。 */
   openOrderSeats: readonly SeatKey[];
   /** 明细上限，默认 `DEFAULT_MISMATCH_LIMIT`；`counts` 不受它影响。 */
@@ -93,7 +97,7 @@ function mismatchKeyOf(mismatch: Mismatch): string {
 }
 
 /**
- * 四条规则的全量明细：已按 `(type, showId, seatId)` 去重并升序，**不截断**。
+ * 五条规则的全量明细：已按 `(type, showId, seatId)` 去重并升序，**不截断**。
  *
  * `type` 的「升序」取字符串字典序（与 JSON 消费者对 `type` 直接排序的结果一致），
  * 再按 `showId`、`seatId` 数值升序 —— 顺序是契约的一部分：两次请求、两台机器给出的报告可逐行比对。
@@ -103,7 +107,10 @@ export function collectMismatches(input: Omit<ReconcileInput, 'limit'>): Mismatc
   const seatByKey = new Map<string, SeatStatusRow>();
   for (const seat of input.seats) seatByKey.set(keyOf(seat.showId, seat.id), seat);
 
-  const ticketKeys = new Set(input.tickets.map((ticket) => keyOf(ticket.showId, ticket.seatId)));
+  // 只把**有效票**放进集合：已作废的票（3.2）不占「座位该是 sold」这条判据。
+  const ticketKeys = new Set(
+    input.tickets.filter((ticket) => !ticket.voided).map((ticket) => keyOf(ticket.showId, ticket.seatId)),
+  );
   const activeLockKeys = new Set(input.activeLocks.map((lock) => keyOf(lock.showId, lock.seatId)));
   const openOrderKeys = new Set(
     input.openOrderSeats.map((order) => keyOf(order.showId, order.seatId)),
@@ -136,7 +143,11 @@ export function collectMismatches(input: Omit<ReconcileInput, 'limit'>): Mismatc
   }
 
   for (const ticket of input.tickets) {
-    // 规则 2：票在，座位不是 `sold`（或座位行根本不存在）。
+    // 规则 2 只对**有效票**说话（3.2）：作废票的座位已被放回可选（未开场）或仍 sold（已开场），
+    // 两种都不是「票与非 sold 座位不一致」，把作废票算进来会让每次退票都报一条假阳性。
+    if (ticket.voided) continue;
+
+    // 规则 2：有效票在，座位不是 `sold`（或座位行根本不存在）。
     const seat = seatByKey.get(keyOf(ticket.showId, ticket.seatId));
     if (seat === undefined) {
       record('TICKET_WITHOUT_SOLD_SEAT', ticket.showId, ticket.seatId, true);
@@ -152,6 +163,18 @@ export function collectMismatches(input: Omit<ReconcileInput, 'limit'>): Mismatc
       record('ACTIVE_LOCK_ON_UNLOCKED_SEAT', lock.showId, lock.seatId, true);
     } else if (seat.status !== 'locked') {
       record('ACTIVE_LOCK_ON_UNLOCKED_SEAT', lock.showId, lock.seatId);
+    }
+  }
+
+  for (const order of input.openOrderSeats) {
+    // 规则 5（3.2）：未关单订单占着的座位却是 `available` —— 一边能被人买、一边还挂着未完成订单。
+    //
+    // 判据刻意只看这两条（Design Note 4）：不检查 `expires_at`（那是 2.5 的账），不检查票
+    // （票的一致性归规则 1/2）。因此「`pending` 订单 + 座位 `locked`」的接管形态仍然零误报。
+    // 座位行不存在（孤儿订单）不归本规则：那不是「可售座位上挂着订单」。
+    const seat = seatByKey.get(keyOf(order.showId, order.seatId));
+    if (seat !== undefined && seat.status === 'available') {
+      record('ORDER_ON_SELLABLE_SEAT', order.showId, order.seatId);
     }
   }
 
@@ -176,6 +199,7 @@ export function toReport(
   const counts: ReconcileCounts = {
     ACTIVE_LOCK_ON_UNLOCKED_SEAT: 0,
     LOCKED_SEAT_WITHOUT_OWNER: 0,
+    ORDER_ON_SELLABLE_SEAT: 0,
     SOLD_WITHOUT_TICKET: 0,
     TICKET_WITHOUT_SOLD_SEAT: 0,
   };

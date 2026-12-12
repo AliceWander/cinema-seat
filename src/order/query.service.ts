@@ -57,7 +57,11 @@ export interface OrderListItemView {
  *
  * - 没有金额是 2.2 的显式决定（NFR-5：`order.amount_cents` 是唯一真相）；查询接口若为了「方便」
  *   顺手 join 出来一个 `amountCents`，就会在响应里制造第二个真相的读法，退款对账出现两种口径。
- * - 没有状态是票表本身就没有状态列（票只在 `paid` 之后生成）：假装有只会给出恒空或恒全量的假语义。
+ * - 没有「状态机」：票只有「有效 / 已作废」两态，且作废是不可逆的一次性事实（Story 3.2），
+ *   故用一个布尔 `voided` 表达式，而不是三态 `status`（票表没有状态列）。
+ *
+ * `voided` 是 3.2 的唯一对外出口：不新建验票 / 检票端点，作废态由观众自己的票列表承载
+ * （历史可见：作废票仍属于本人，`where` 不变）。
  */
 export interface TicketListItemView {
   id: number;
@@ -65,6 +69,8 @@ export interface TicketListItemView {
   showId: number;
   seatId: number;
   createdAt: string;
+  /** 已作废（Story 3.2）：`voided_at IS NOT NULL`。座位已释放（未开场）或仍 `sold`（已开场）。 */
+  voided: boolean;
   show: ShowRefView | null;
   seat: SeatRefView | null;
 }
@@ -210,6 +216,7 @@ export async function listOrders(
  * `holderId` 进 WHERE。
  * 唯一的差别是**没有 `status` 形参** —— 票没有状态列，`GET /api/tickets?status=...` 在路由层
  * 一律 400，而不是静默忽略（忽略会让前端先做出一个「只看有效票」的开关，上线后才发现它什么都没过滤）。
+ * 作废态走 `voided` 布尔字段（Story 3.2），不是过滤参数：作废票仍属本人，历史必须可见。
  */
 export async function listTickets(
   holderId: string,
@@ -231,6 +238,7 @@ export async function listTickets(
           showId: true,
           seatId: true,
           createdAt: true,
+          voidedAt: true,
         },
       });
       return [counted, page] as const;
@@ -253,6 +261,7 @@ export async function listTickets(
       showId: row.showId,
       seatId: row.seatId,
       createdAt: row.createdAt.toISOString(),
+      voided: row.voidedAt !== null,
       show: refs.shows.get(row.showId) ?? null,
       seat: refs.seats.get(row.seatId) ?? null,
     })),
