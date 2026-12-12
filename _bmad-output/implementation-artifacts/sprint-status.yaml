@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-10-2026 22:25
-last_updated: 12-12-2026 12:41
+last_updated: 12-12-2026 14:18
 project: cinema-seat
 project_key: cinemaseat
 tracking_system: file-system
@@ -40,7 +40,7 @@ story_location: _bmad-output/implementation-artifacts
 #   Sprint 2 = Epic 2 (2-1..2-6) + Story 3.2, 3.3
 
 development_status:
-  epic-1: in-progress
+  epic-1: done                 # 5 条故事 + 1.4b 全 done（2026-12-12 随 3.2 收尾一并结清）
   1-1-seat-map-display: done
   1-2-seat-lock-mutex: done
   1-3-lock-timeout-release: done
@@ -49,7 +49,7 @@ development_status:
   1-5-lock-holding-rules: done
   epic-1-retrospective: optional
 
-  epic-2: in-progress
+  epic-2: done                 # 6 条故事 + 2.2b 全 done（2.3 / 2.4 由 2.2 一并交付，D-053）
   2-1-create-order-from-lock: done
   2-2-mock-payment-gateway: done   # 两轮代码评审已收（台账在 spec-2-2 的 Review Triage Log），缺陷全部处置或登记
   2-2b-payment-ui: done          # 两轮评审（16+5 条，台账在 spec-2-2b）+ 人方 npm run dev 验收通过（2026-12-12），292 项全绿
@@ -59,8 +59,8 @@ development_status:
   2-6-order-ticket-query: done      # GET /api/orders + GET /api/tickets（只读、身份过滤进 WHERE、分页上限 100）+ tests/query.test.ts（20 例）
   epic-2-retrospective: optional
 
-  epic-3: in-progress
+  epic-3: done                 # 3.1 / 3.2 / 3.3 全 done（3.2 是最后一条，人方 2026-12-12 14:17 验收通过）
   3-1-lock-monitoring: done        # 实现 + 三层评审 24 条裁定 + 人方真机验收通过（2026-12-12：/health 200 ok、两 sweeper 每秒 1 轮、ops 列表 403×2/200、真锁 3 座 total:3 且 remainingSeconds 递减、卸锁归零）
-  3-2-force-release-void: review # 实现 + 三层评审 24 条裁定（6 patch / 3 defer / 其余驳回），22 文件 380 项全绿、typecheck 干净；待人方真机验收后置 done
+  3-2-force-release-void: done # 实现 + 三层评审 24 条裁定（6 patch / 3 defer / 其余驳回），22 文件 380 项全绿；人方真机验收 2026-12-12 14:17 通过（AC1/AC3/AC4/AC6/AC8/AC9 + 三种 409 拒绝 + 审计恰 2 行；AC5/AC7 由 tests/ops-actions.test.ts 覆盖），见 spec-3-2 的 Verification
   3-3-reconciliation-alert: done  # 实现 + 三层评审 21 条裁定；人方委托代跑真机验收通过（2026-12-12 11:35：/health 200 ok、403 双分支同体、种子 16=10+6 逐条命中、真锁/真支付不产生误报）
   epic-3-retrospective: optional

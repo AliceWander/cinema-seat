@@ -215,3 +215,14 @@ context:
   2. 作废不把订单置 `closed` → 「未开场作废」与「作废后对账」两条用例红（R5 当场报出「座位 available + 订单 paid」）。
   3. 去掉开场判定（`started` 恒 `false`）→ 「已开场作废」「开场边界」「已开场作废后的规则 1」三条用例红。
   4. 审计改用全局 client 写（脱离事务）→ 「审计行随事务回滚一起消失」用例红。
+
+**人方真机验收（2026-12-12 14:15–14:18，`npm run dev:api` + curl，show=1）**
+
+- 强制释放：种子 `locked` 无账本座位 12（A12）→ 200 `{"released":true}`，座位回 `available`；同座再调 → 200 `{"alreadyReleased":true}`。
+- 三种拒绝：真锁座位 2（TTL 未过期）→ 409 `LOCK_NOT_EXPIRED`；下单后座位 2 → 409 `ORDER_HOLDS_SEAT`；已售座位 1 → 409 `SEAT_NOT_LOCKED`。
+- 鉴权：无 `X-Operator-Token` → 403 `OPERATOR_UNAUTHORIZED`。
+- 全流程作废：锁 2 → 下单 11051 → 网关 success 出票 2160 → 作废 → 200 `{voided:true, seatReleased:true, refund.amountCents:4500}`；票 `voided:true`、座位 `available`、订单 `closed`（`closedAt` 与作废同刻）；重复作废 → 200 `{alreadyVoided:true}` 且退款仍 1 行。
+- 作废后再售同座（AC9）：`acceptance-holder-002` 锁 2 → 下单 11052 → success 出票 2161 插入成功；此时该座两张票中恰一张 `voided_at IS NULL`。
+- 审计：`ops_action_log` 恰 2 行（`force_release` seat 12、`void_ticket` ticket 2160，`outcome=applied`）—— `alreadyReleased` 与三次 409 均未写行。
+- **对账口径**：`POST /api/ops/reconcile` 在这台机器上是 `mismatch / total 17`，且两次调用（作废后、再售后）完全不增不减、样本一致；逐条归因为**既有脏数据**：9 条 `LOCKED_SEAT_WITHOUT_OWNER` = 种子写死的 `locked` 座位（无账本，见 `deferred-work.md` 1.3 条目）、6 条 `SOLD_WITHOUT_TICKET` = 种子的 6 个 `sold` 座位、2 条 `VOIDED_WITHOUT_REFUND` = 03:58 两条历史票（规则 6 正确检出，非本故事产生）、`tests` 遗留的两场 `tmp reverse` 场次。故 AC10 的「`consistent`」只能在测试夹具里成立（种子自身就不自洽），本条验收结论取「**本次作废零新增不一致**」，并顺带确认规则 2 已排除作废票（`TICKET_WITHOUT_SOLD_SEAT: 0`，座位 2 作废后已回 `available`）与 R5 不误报（`ORDER_ON_SELLABLE_SEAT: 0`）。
+- 未在真机覆盖：AC5（已开场不释放座位）与 AC7（并发同票恰一次退款）—— 库里无已开场场次、手工也构造不出并发；两者由 `tests/ops-actions.test.ts` 的专用用例覆盖（开场边界用例含 `startsAt == now`）。
